@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import json
 import re
+import sys
+import time
 from pathlib import Path
 
 from embedder import Embedder, scrub
@@ -46,6 +48,8 @@ from vectorstore import Chunk, VectorStore
 MAX_CHUNK_CHARS = _SAFE_INPUT_CHARS                          # hard cap (header + body)
 TARGET_CHUNK_CHARS = max(800, int(_SAFE_INPUT_CHARS * 0.6))  # soft packing target
 MIN_CHUNK_CHARS = 200                                        # below this, merge with neighbor
+# Transcript chunks embedded and saved per batch (MS4CC#153): a stopped run keeps every saved batch.
+SAVE_BATCH = 500
 
 
 def _hard_split(text: str, limit: int) -> list[str]:
@@ -383,6 +387,30 @@ class Indexer:
         if self.verbose:
             print(msg)
 
+    def _embed_and_store(self, chunks: list, label: str) -> int:
+        """Embed and store chunks in batches of SAVE_BATCH, saving each batch before
+        the next is embedded (MS4CC#153). vectors.db moves forward while a long run
+        works, and a run that is stopped keeps every saved batch: the next run starts
+        from max_end_line_for_source, so it resumes after the last saved batch
+        instead of starting over. The chunks are in line order (chunk_transcript), so
+        the saved batches are always a contiguous prefix. Prints progress with an ETA
+        to stderr when there is more than one batch."""
+        total = len(chunks)
+        batches = (total + SAVE_BATCH - 1) // SAVE_BATCH
+        stored = 0
+        started = time.monotonic()
+        for b in range(batches):
+            part = chunks[b * SAVE_BATCH:(b + 1) * SAVE_BATCH]
+            vectors = self.embedder.embed_batch([c.text for c in part])
+            stored += self.store.upsert(part, vectors)
+            done = min(total, (b + 1) * SAVE_BATCH)
+            if batches > 1:
+                elapsed = time.monotonic() - started
+                eta = elapsed / done * (total - done)
+                print(f"[indexer] {label}: {done}/{total} chunks saved "
+                      f"({elapsed:.0f} s, about {eta:.0f} s left)", file=sys.stderr, flush=True)
+        return stored
+
     def index_memory_file(self, path: Path) -> int:
         """Chunk + embed + store a single memory file. Returns number of new chunks."""
         if not path.exists():
@@ -428,8 +456,7 @@ class Indexer:
             chunks = chunk_transcript(tail, str(path), start_line_offset=last_embedded)
             if not chunks:
                 return 0
-            vectors = self.embedder.embed_batch([c.text for c in chunks])
-            n = self.store.upsert(chunks, vectors)
+            n = self._embed_and_store(chunks, f"{path.name} (incremental, from line {last_embedded + 1})")
             self._log(f"  indexed transcript (incremental): {path.name} +{n} chunks "
                       f"(from line {last_embedded + 1})")
             return n
@@ -444,8 +471,7 @@ class Indexer:
         if not chunks:
             return 0
         self.store.delete_by_source_path(str(path))
-        vectors = self.embedder.embed_batch([c.text for c in chunks])
-        n = self.store.upsert(chunks, vectors)
+        n = self._embed_and_store(chunks, f"{path.name} (full baseline)")
         self._log(f"  indexed transcript (full baseline): {path.name} → {n} chunks")
         return n
 
