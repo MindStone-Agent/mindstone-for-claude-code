@@ -78,6 +78,31 @@ from scrubber import SECRET_PATTERNS, scrub  # noqa: E402,F401
 # Embedder
 # ---------------------------------------------------------------------------
 
+
+# How much of an embed error to log: enough to show what the server said
+# (Ollama's runner errors put the cause after a ~100-char request prefix).
+ERROR_LOG_CHARS = 400
+
+# Phrases an embedding server uses when the input is longer than the model's
+# context. Only these mean "too long"; a bare HTTP 400 does not (MS4CC#155).
+_LENGTH_MARKERS = (
+    "context length",
+    "maximum context",
+    "input length exceeds",
+    "too long",
+)
+
+
+def _is_length_error(msg: str) -> bool:
+    """Whether an embed error says the input was too long for the model."""
+    low = msg.lower()
+    return any(m in low for m in _LENGTH_MARKERS)
+
+
+def _is_http_400(e: Exception, msg: str) -> bool:
+    """Whether an embed error is an HTTP 400 (by status code, or by message)."""
+    return getattr(e, "status_code", None) == 400 or " 400" in msg or msg.startswith("400")
+
 class Embedder:
     """OpenAI-compatible embedding client.
 
@@ -130,28 +155,39 @@ class Embedder:
         """Embed one already-scrubbed string, guaranteeing no exception escapes.
 
         Cap at SAFE_INPUT_CHARS up front (keeps us under the model's token
-        ceiling at any density); if the model still rejects it for length,
-        halve and retry; as a final fallback return a zero vector. Every lossy
-        step is counted and logged so failures are never silent.
+        ceiling at any density); if the model still rejects it for LENGTH
+        (the error says so, see _is_length_error), halve and retry. Any other
+        HTTP 400 (for example Ollama's runner failing under concurrent
+        requests, "do embedding request: Post ...") is retried once with the
+        input unchanged and then counted as a failure, never truncated: a 400
+        is not evidence that the input was too long (MS4CC#155). As a final
+        fallback return a zero vector. Every lossy step is counted and logged
+        so failures are never silent.
         """
         if len(text) > SAFE_INPUT_CHARS:
             text = text[:SAFE_INPUT_CHARS]
             self.stats["truncated"] += 1
         attempt = text
-        for _ in range(5):
+        retried_400 = False
+        for _ in range(6):
             try:
                 resp = client.embeddings.create(model=self.model, input=attempt)
                 return resp.data[0].embedding
             except Exception as e:
-                msg = str(e).lower()
-                if "context length" in msg or "maximum context" in msg or "too long" in msg or " 400" in msg:
-                    # Length rejection — shrink and retry.
+                msg = str(e)
+                if _is_length_error(msg):
+                    # Length rejection: shrink and retry.
                     attempt = attempt[: max(256, len(attempt) // 2)]
                     self.stats["truncated"] += 1
                     continue
-                # Non-length error (network, model down, etc.): don't spin.
+                if _is_http_400(e, msg) and not retried_400:
+                    # A 400 that isn't about length: once more, unchanged.
+                    retried_400 = True
+                    continue
+                # Non-length error (network, model down, a repeated non-length
+                # 400): don't spin, and don't truncate.
                 self.stats["failed"] += 1
-                print(f"[embedder] embed failed ({type(e).__name__}: {str(e)[:120]}); "
+                print(f"[embedder] embed failed ({type(e).__name__}: {msg[:ERROR_LOG_CHARS]}); "
                       f"using zero vector", file=sys.stderr)
                 return [0.0] * DEFAULT_DIMS
         self.stats["failed"] += 1
