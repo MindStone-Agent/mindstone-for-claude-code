@@ -35,6 +35,21 @@ import sqlite_vec
 
 from scrubber import scrub
 
+
+def no_lone_surrogates(text: str) -> str:
+    """Replace unpaired UTF-16 surrogates with U+FFFD.
+
+    A transcript line cut inside an emoji's JSON escape decodes to a lone
+    surrogate (a backslash-u-d83d escape). Neither the embedder nor SQLite can encode that as
+    UTF-8, and before this the upsert raised mid-transaction, which left the
+    checkpoint's connection holding the write lock (2026-12-12).
+    """
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "surrogatepass").decode("utf-8", "replace")
+
 EMBEDDING_DIMS = 768  # nomic-embed-text via local Ollama (8K context)
 
 # sqlite-vec refuses a KNN k above this — "k value in knn query too large,
@@ -134,7 +149,7 @@ class VectorStore:
             # Single choke point: nothing reaches `chunks.text` (what recall
             # returns) unscrubbed, whatever the ingest path. Scrub before the id
             # so an unchanged scrubbed chunk keeps a stable id.
-            clean = scrub(chunk.text)
+            clean = scrub(no_lone_surrogates(chunk.text))
             if clean != chunk.text:
                 chunk.text = clean
                 chunk.chunk_id = None

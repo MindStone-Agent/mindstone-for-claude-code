@@ -260,6 +260,11 @@ def vectorize_transcript(archived_path: Path) -> dict:
         print(f"[session_end] Failed to index transcript: {e}", file=sys.stderr)
         result["chunks"] = 0
         result["error"] = str(e)[:200]
+    finally:
+        # Closing discards a transaction a failed upsert left open. Without it
+        # this connection kept the write lock and the memory reindex that
+        # follows failed with "database is locked" (2026-12-12).
+        store.close()
     result["truncated"] = embedder.stats.get("truncated", 0)
     result["failed"] = embedder.stats.get("failed", 0)
     return result
