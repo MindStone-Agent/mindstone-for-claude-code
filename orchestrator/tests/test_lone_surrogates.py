@@ -55,7 +55,7 @@ def test_transcript_chunks_carry_no_lone_surrogate():
     assert all(_encodes(c.text) for c in chunks)
 
 
-def test_upsert_with_a_lone_surrogate_leaves_no_lock(tmp_path):
+def test_upsert_accepts_a_lone_surrogate(tmp_path):
     db = tmp_path / "vectors.db"
     store = VectorStore(db)
     store.init_schema()
@@ -65,7 +65,7 @@ def test_upsert_with_a_lone_surrogate_leaves_no_lock(tmp_path):
                   text=f"turn text {LONE} cut")
     assert store.upsert([chunk], [[0.0] * vec_len]) == 1
     store.close()
-    # A second connection must be able to take the write lock at once.
+    # The lock itself is checked with the store still open, in the rollback test below.
     other = VectorStore(db)
     other.init_schema()
     other.close()
