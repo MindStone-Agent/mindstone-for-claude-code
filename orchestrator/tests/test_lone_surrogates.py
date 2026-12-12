@@ -39,10 +39,9 @@ def test_helper_replaces_only_unpaired_surrogates():
     assert no_lone_surrogates is not None, "vectorstore.no_lone_surrogates is missing"
     assert no_lone_surrogates("plain ascii") == "plain ascii"
     assert no_lone_surrogates("emoji \U0001F600 kept") == "emoji \U0001F600 kept"
-    cleaned = no_lone_surrogates(f"cut {LONE} here")
-    assert _encodes(cleaned)
-    assert cleaned.startswith("cut ") and cleaned.endswith(" here")
-    assert "�" in cleaned
+    assert no_lone_surrogates(f"cut {LONE} here") == "cut \ufffd here"  # one replacement, not three
+    # A pair held as two separate code points is joined back into the emoji.
+    assert no_lone_surrogates("pair \ud83d\ude00 joined") == "pair \U0001F600 joined"
 
 
 def test_transcript_chunks_carry_no_lone_surrogate():
@@ -70,3 +69,24 @@ def test_upsert_with_a_lone_surrogate_leaves_no_lock(tmp_path):
     other = VectorStore(db)
     other.init_schema()
     other.close()
+
+
+def test_failed_upsert_rolls_back_and_frees_the_lock(tmp_path):
+    """A write that fails mid-upsert (here a vector of the wrong size) leaves no
+    partial chunk row and no lock, even while the store is still open."""
+    import sqlite3
+    db = tmp_path / "vectors.db"
+    store = VectorStore(db)
+    store.init_schema()
+    chunk = Chunk(source_type="memory", source_path="/tmp/a.md", start_line=1, end_line=1, text="a memory")
+    with pytest.raises(Exception):
+        store.upsert([chunk], [[0.0] * 3])  # the vec table wants the full dimension
+    rows = store._conn_or_init().execute("SELECT COUNT(*) FROM chunks WHERE source_path = ?", ("/tmp/a.md",)).fetchone()[0]
+    assert rows == 0, f"a failed upsert left {rows} partial row(s)"
+    probe = sqlite3.connect(db, timeout=0.2)
+    try:
+        probe.execute("BEGIN IMMEDIATE")  # raises "database is locked" if the failed write kept the lock
+        probe.rollback()
+    finally:
+        probe.close()
+    store.close()

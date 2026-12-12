@@ -342,74 +342,78 @@ def reindex_changed_memory() -> tuple[int, int, int, int]:
         return 0, 0, 0, 0
 
     store = VectorStore(DB_PATH)
-    store.init_schema()
     try:
-        embedder = Embedder()
-    except Exception as e:
-        print(f"[session_end] Embedder not available ({e}); skipping memory reindex.", file=sys.stderr)
-        return 0, 0, 0, 0
-
-    # Build {source_path: max(last_seen_at)} for memory chunks already in store.
-    stored: dict[str, int] = {}
-    try:
-        import sqlite3
-        conn = sqlite3.connect(DB_PATH)
-        cur = conn.execute(
-            "SELECT source_path, MAX(last_seen_at) FROM chunks "
-            "WHERE source_type='memory' GROUP BY source_path"
-        )
-        for path, ts in cur.fetchall():
-            stored[path] = int(ts or 0)
-        conn.close()
-    except Exception as e:
-        print(f"[session_end] Could not query vector store ({e}); skipping memory reindex.", file=sys.stderr)
-        return 0, 0, 0, 0
-
-    idx = Indexer(store, embedder, verbose=False)
-    state = _load_index_state()
-    files_reindexed = 0
-    chunks_added = 0
-    for p in sorted(MEMORY_DIR.glob("*.md")):
-        body_hash = _memory_body_hash(p)
-        if body_hash is None:
-            continue
-        key = str(p)
-        if state.get(key) == body_hash:
-            continue  # counters may have bumped, but the content is unchanged
-
-        if key not in state:
-            # No hash recorded yet. Seed from the legacy mtime rule: if the
-            # store already considers this file indexed, adopt the hash
-            # without re-embedding (keeps the sidecar upgrade free).
-            try:
-                mtime = int(p.stat().st_mtime)
-            except Exception:
-                continue
-            last_seen = stored.get(key, 0)
-            if mtime <= last_seen + 2:
-                state[key] = body_hash
-                continue
-
+        store.init_schema()
         try:
-            n = idx.index_memory_file(p)
-            state[key] = body_hash
-            if n > 0:
-                files_reindexed += 1
-                chunks_added += n
+            embedder = Embedder()
         except Exception as e:
-            print(f"[session_end] Failed to re-index {p.name}: {e}", file=sys.stderr)
+            print(f"[session_end] Embedder not available ({e}); skipping memory reindex.", file=sys.stderr)
+            return 0, 0, 0, 0
 
-    # Drop state entries for deleted memory files.
-    live = {str(p) for p in MEMORY_DIR.glob("*.md")}
-    state = {k: v for k, v in state.items() if k in live}
-    _save_index_state(state)
+        # Build {source_path: max(last_seen_at)} for memory chunks already in store.
+        stored: dict[str, int] = {}
+        try:
+            import sqlite3
+            conn = sqlite3.connect(DB_PATH)
+            cur = conn.execute(
+                "SELECT source_path, MAX(last_seen_at) FROM chunks "
+                "WHERE source_type='memory' GROUP BY source_path"
+            )
+            for path, ts in cur.fetchall():
+                stored[path] = int(ts or 0)
+            conn.close()
+        except Exception as e:
+            print(f"[session_end] Could not query vector store ({e}); skipping memory reindex.", file=sys.stderr)
+            return 0, 0, 0, 0
 
-    return (
-        files_reindexed,
-        chunks_added,
-        embedder.stats.get("truncated", 0),
-        embedder.stats.get("failed", 0),
-    )
+        idx = Indexer(store, embedder, verbose=False)
+        state = _load_index_state()
+        files_reindexed = 0
+        chunks_added = 0
+        for p in sorted(MEMORY_DIR.glob("*.md")):
+            body_hash = _memory_body_hash(p)
+            if body_hash is None:
+                continue
+            key = str(p)
+            if state.get(key) == body_hash:
+                continue  # counters may have bumped, but the content is unchanged
+
+            if key not in state:
+                # No hash recorded yet. Seed from the legacy mtime rule: if the
+                # store already considers this file indexed, adopt the hash
+                # without re-embedding (keeps the sidecar upgrade free).
+                try:
+                    mtime = int(p.stat().st_mtime)
+                except Exception:
+                    continue
+                last_seen = stored.get(key, 0)
+                if mtime <= last_seen + 2:
+                    state[key] = body_hash
+                    continue
+
+            try:
+                n = idx.index_memory_file(p)
+                state[key] = body_hash
+                if n > 0:
+                    files_reindexed += 1
+                    chunks_added += n
+            except Exception as e:
+                print(f"[session_end] Failed to re-index {p.name}: {e}", file=sys.stderr)
+
+        # Drop state entries for deleted memory files.
+        live = {str(p) for p in MEMORY_DIR.glob("*.md")}
+        state = {k: v for k, v in state.items() if k in live}
+        _save_index_state(state)
+
+        return (
+            files_reindexed,
+            chunks_added,
+            embedder.stats.get("truncated", 0),
+            embedder.stats.get("failed", 0),
+        )
+    finally:
+        # Close on every path, so a failed write can never keep the lock (2026-12-12).
+        store.close()
 
 # ---------------------------------------------------------------------------
 # Auto-increment hits based on memory filenames appearing in the transcript
