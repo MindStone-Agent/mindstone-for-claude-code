@@ -73,6 +73,7 @@ API_KEY_FILE = Path.home() / ".config" / "openai-api-key"  # only consulted if b
 # Patterns and scrub() live in scrubber.py so every store writer shares them;
 # re-exported here for existing importers (`from embedder import scrub`).
 from scrubber import SECRET_PATTERNS, scrub  # noqa: E402,F401
+from textclean import no_lone_surrogates  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Embedder
@@ -120,7 +121,7 @@ class Embedder:
         """Embed a single string. Over-long input is capped to SAFE_INPUT_CHARS
         (counted in self.stats) so a stray long input can never raise. Returns a
         vector (zero-vector only if the model rejects it even after truncation)."""
-        clean = scrub(text) if text else ""
+        clean = scrub(no_lone_surrogates(text)) if text else ""
         if not clean:
             return [0.0] * DEFAULT_DIMS
         client = self._client_or_init()
@@ -175,7 +176,7 @@ class Embedder:
         for i in range(0, len(texts), BATCH_SIZE):
             batch: list[str] = []
             for t in texts[i : i + BATCH_SIZE]:
-                c = scrub(t) if t else ""
+                c = scrub(no_lone_surrogates(t)) if t else ""
                 c = c if c else " "
                 if len(c) > SAFE_INPUT_CHARS:
                     c = c[:SAFE_INPUT_CHARS]

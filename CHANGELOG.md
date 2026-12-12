@@ -10,6 +10,12 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 ## [Unreleased]
 
 ### Fixed
+- **Checkpoint: a cut emoji no longer breaks embedding or locks the vector store** (#161): a
+  transcript line cut inside an emoji's JSON escape decodes to an unpaired UTF-16 surrogate, which
+  neither the embedder nor SQLite can encode. The embedder and the store's upsert now replace it with
+  U+FFFD, and a failed upsert rolls back, leaving no partial rows and no write lock. The transcript pass
+  and the memory reindex each close their store on every path, so a failed write can no longer make
+  the reindex that follows fail with "database is locked".
 - **Fleet: a turn ended by an API error ends on the board** (synapse#31): Claude Code fires
   `StopFailure` instead of `Stop` then (rate limit, overload); the reporter now sends `turn.ended`
   for it, so the session goes idle at once instead of a minute later. In a subagent, `StopFailure`

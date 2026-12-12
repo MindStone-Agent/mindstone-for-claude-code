@@ -28,7 +28,7 @@ try:
     from embedder import SAFE_INPUT_CHARS as _SAFE_INPUT_CHARS
 except ImportError:  # older embedder build without the constant
     _SAFE_INPUT_CHARS = 2400
-from vectorstore import Chunk, VectorStore
+from vectorstore import Chunk, VectorStore, no_lone_surrogates
 
 # ---------------------------------------------------------------------------
 # Chunk sizing
@@ -310,6 +310,8 @@ def chunk_transcript(jsonl_text: str, source_path: str, start_line_offset: int =
         buf_len += add
 
     flush()
+    for c in chunks:  # before embedding: a lone surrogate fails the embedder and SQLite
+        c.text = no_lone_surrogates(c.text)
     return chunks
 
 _BASH_OUTPUT = re.compile(r"<(bash-stdout|bash-stderr|local-command-stdout)>[\s\S]*?</\1>")

@@ -35,6 +35,8 @@ import sqlite_vec
 
 from scrubber import scrub
 
+from textclean import no_lone_surrogates  # noqa: E402,F401  (re-exported)
+
 EMBEDDING_DIMS = 768  # nomic-embed-text via local Ollama (8K context)
 
 # sqlite-vec refuses a KNN k above this — "k value in knn query too large,
@@ -130,53 +132,59 @@ class VectorStore:
         now = int(time.time())
 
         inserted = 0
-        for chunk, vec in zip(chunks, vectors):
-            # Single choke point: nothing reaches `chunks.text` (what recall
-            # returns) unscrubbed, whatever the ingest path. Scrub before the id
-            # so an unchanged scrubbed chunk keeps a stable id.
-            clean = scrub(chunk.text)
-            if clean != chunk.text:
-                chunk.text = clean
-                chunk.chunk_id = None
-            chunk_id = chunk.chunk_id or chunk.compute_id()
-            # Check if already indexed
-            existing = conn.execute(
-                "SELECT chunk_id FROM chunks WHERE chunk_id = ?", (chunk_id,)
-            ).fetchone()
+        try:
+            for chunk, vec in zip(chunks, vectors):
+                # Single choke point: nothing reaches `chunks.text` (what recall
+                # returns) unscrubbed, whatever the ingest path. Scrub before the id
+                # so an unchanged scrubbed chunk keeps a stable id.
+                clean = scrub(no_lone_surrogates(chunk.text))
+                if clean != chunk.text:
+                    chunk.text = clean
+                    chunk.chunk_id = None
+                chunk_id = chunk.chunk_id or chunk.compute_id()
+                # Check if already indexed
+                existing = conn.execute(
+                    "SELECT chunk_id FROM chunks WHERE chunk_id = ?", (chunk_id,)
+                ).fetchone()
 
-            if existing:
-                conn.execute(
-                    "UPDATE chunks SET last_seen_at = ? WHERE chunk_id = ?",
-                    (now, chunk_id),
-                )
-            else:
-                conn.execute(
-                    """INSERT INTO chunks
-                    (chunk_id, source_type, source_path, start_line, end_line, text, metadata_json, created_at, last_seen_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        chunk_id,
-                        chunk.source_type,
-                        chunk.source_path,
-                        chunk.start_line,
-                        chunk.end_line,
-                        chunk.text,
-                        json.dumps(chunk.metadata),
-                        now,
-                        now,
-                    ),
-                )
-                # Insert into vec table — need rowid bridge
-                rowid = conn.execute(
-                    "SELECT rowid FROM chunks WHERE chunk_id = ?", (chunk_id,)
-                ).fetchone()[0]
-                conn.execute(
-                    "INSERT INTO vec_chunks(rowid, embedding) VALUES (?, ?)",
-                    (rowid, _vec_to_blob(vec)),
-                )
-                inserted += 1
+                if existing:
+                    conn.execute(
+                        "UPDATE chunks SET last_seen_at = ? WHERE chunk_id = ?",
+                        (now, chunk_id),
+                    )
+                else:
+                    conn.execute(
+                        """INSERT INTO chunks
+                        (chunk_id, source_type, source_path, start_line, end_line, text, metadata_json, created_at, last_seen_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            chunk_id,
+                            chunk.source_type,
+                            chunk.source_path,
+                            chunk.start_line,
+                            chunk.end_line,
+                            chunk.text,
+                            json.dumps(chunk.metadata),
+                            now,
+                            now,
+                        ),
+                    )
+                    # Insert into vec table — need rowid bridge
+                    rowid = conn.execute(
+                        "SELECT rowid FROM chunks WHERE chunk_id = ?", (chunk_id,)
+                    ).fetchone()[0]
+                    conn.execute(
+                        "INSERT INTO vec_chunks(rowid, embedding) VALUES (?, ?)",
+                        (rowid, _vec_to_blob(vec)),
+                    )
+                    inserted += 1
 
-        conn.commit()
+            conn.commit()
+        except Exception:
+            # Never leave a half-written chunk or the write lock behind: a vector of
+            # the wrong size, a full disk or a sqlite-vec error lands here (2026-12-12).
+            conn.rollback()
+            raise
         return inserted
 
     def delete_by_source_path(self, source_path: str) -> int:
