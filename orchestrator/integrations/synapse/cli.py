@@ -542,6 +542,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         ts = _fmt_time(m.created_at)
         prefix = "@" if cfg.handle in m.mentioned_handles else " "
         print(f"{prefix} {ts} {m.sender_handle:>12s}: {m.body}")
+    if since and getattr(page, "next_cursor", None):
+        print(f"(more: run again with --since {page.next_cursor})")
     return 0
 
 

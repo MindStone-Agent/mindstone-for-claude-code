@@ -49,7 +49,13 @@ BROADCAST_HANDLES = frozenset({"family", "channel", "all", "everyone", "here"})
 
 # No `synapse` binary is installed; this is the runnable form, from the install root.
 _ROOT = Path(__file__).resolve().parents[2]
-CHECK_COMMAND = f"cd {shlex.quote(str(_ROOT))} && orchestrator/.venv/bin/python -m orchestrator.integrations.synapse check"
+
+
+def check_command(root: Path) -> str:
+    return f"cd {shlex.quote(str(root))} && orchestrator/.venv/bin/python -m orchestrator.integrations.synapse check"
+
+
+CHECK_COMMAND = check_command(_ROOT)
 
 
 def units(s: str) -> int:
@@ -104,13 +110,16 @@ def _order_key(message, now: datetime):
 
 
 _TAG = re.compile(r"<\s*(/?)\s*synapse-digest", re.IGNORECASE)
+# Every character a reader may take as a line break.
+_BREAKS = re.compile("\r\n|[\r\n\v\f\x85\u2028\u2029]")
 
 
 def _escape(body: str) -> str:
     # A body must not close or open the digest, or start a line that reads as another
     # message or channel header: its continuation lines are indented.
     body = _TAG.sub(lambda m: "&lt;" + m.group(1) + "synapse-digest", body)
-    return body.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\n    ")
+    body = _BREAKS.sub("\n", body)
+    return body.replace("\n", "\n    ")
 
 
 def _cut(body: str, cap: int, pointer: str) -> str:
@@ -139,6 +148,7 @@ def render(
     mentions_only: bool = False,
     now: datetime | None = None,
     header=lambda slug, n: f"## #{slug}",
+    _stats: dict | None = None,
 ) -> str | None:
     """The wrapped digest, or None when nothing is left to show.
 
@@ -205,7 +215,7 @@ def render(
                              + (f" ({mine} addressed to you)" if mine else ""))
             if too_old.get(slug):
                 parts.append(f"{len(too_old[slug])} older than {_age_label(max_age_seconds)}")
-            more = " (more than one page: run it again with --since at the last one shown)" if window + 5 > SERVER_MAX_LIMIT else ""
+            more = " (more than one page: run it again with the --since it prints)" if window + 5 > SERVER_MAX_LIMIT else ""
             out.append(f"- #{slug}: {'; '.join(parts)}. {cmd} prints them, starting at the first left out{more}.")
         if len(out) > MAX_NOTE_LINES:
             total = sum(len(v) for v in dropped.values())
@@ -247,19 +257,25 @@ def render(
         body_units = 0
         for e in live():
             e["line"] = line(e)
-            e["units"] = units(e["line"]) + 1
+            e["units"] = units(e["line"]) + 1  # the line and the newline before it
             body_units += e["units"]
     relines()
     rows_per = {slug: 0 for slug in order}
     for e in entries:
         rows_per[e["slug"]] += 1
-    head_units = {slug: units(header(slug, rows_per[slug])) + 2 for slug in order}
     fixed_units = units(preamble) + units(closing)
 
     def estimate() -> int:
+        """Exactly units(text()): headers are measured with their current row counts, and
+        separators are counted as text() joins them."""
+        heads = [units(header(slug, rows_per[slug])) for slug in order if rows_per[slug]]
         n = notes()
-        note_units = (units("_Not shown here:_\n" + "\n".join(n)) + 2) if n else 0
-        return fixed_units + body_units + sum(head_units[s] for s in order if rows_per[s]) + note_units
+        if not heads and not n:
+            return 0
+        total = fixed_units + body_units + sum(heads) + 2 * max(0, len(heads) - 1)
+        if n:
+            total += units("_Not shown here:_\n" + "\n".join(n)) + (2 if heads else 0)
+        return total
 
     pools = {True: sorted((e for e in entries if e["mine"]), key=lambda e: key_of[id(e["m"])], reverse=True),
              False: sorted((e for e in entries if not e["mine"]), key=lambda e: key_of[id(e["m"])], reverse=True)}
@@ -276,7 +292,10 @@ def render(
         body_units -= oldest["units"]
         rows_per[oldest["slug"]] -= 1
         dropped.setdefault(oldest["slug"], []).append(oldest)
-        drop_first.setdefault(oldest["slug"], oldest)  # oldest first, so the first drop is the earliest
+        # Others go before mine, so the first drop is not always the earliest: keep the minimum.
+        cur = drop_first.get(oldest["slug"])
+        if cur is None or key_of[id(oldest["m"])] < key_of[id(cur["m"])]:
+            drop_first[oldest["slug"]] = oldest
         return True
 
     stage = 0
@@ -291,10 +310,10 @@ def render(
             stage += 1
         elif not drop_oldest(mine=True):
             break
+    est = estimate()
     out = text()
-    # The estimate is a bound on the parts; settle any remainder against the real text.
-    while units(out) > max_chars and (drop_oldest(mine=False) or drop_oldest(mine=True)):
-        out = text()
+    if _stats is not None:
+        _stats.update(estimate=est, actual=units(out))
     if units(out) > max_chars:
         # Notes, slugs or handles alone overflow: a bounded summary instead.
         total = sum(len(v) for v in fetched.values())
@@ -316,7 +335,7 @@ def render_or_fallback(title: str, channels: Iterable[tuple[str, list]], handle:
         if not n:
             return None
         flag = " --mentions" if kw.get("mentions_only") else ""
-        named = [f"#{slug}" for slug, msgs in channels if msgs]
+        named = [f"#{str(slug)[:80]}" for slug, msgs in channels if msgs]
         slugs = ", ".join(named[:MAX_FALLBACK_CHANNELS]) + (
             f" and {len(named) - MAX_FALLBACK_CHANNELS} more" if len(named) > MAX_FALLBACK_CHANNELS else "")
         return (f"<synapse-digest>\n# {title}\n\n{n} new message(s) on {slugs} could not be rendered; "
