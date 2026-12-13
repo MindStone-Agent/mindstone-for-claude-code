@@ -117,18 +117,26 @@ HANDOFF_STATE_FILE = ORCHESTRATOR_DIR / "transcripts" / ".handoff_state.json"
 # A slash command and its arguments when every word is itself a command: "/loop /synapse-watch",
 # "/checkpoint". Free text after the command ("/loop 5m check the deploy") is a request, not this.
 _BARE_COMMANDS = re.compile(r"/[\w:.-]+(?:\s+/[\w:.-]+)*")
+# One or more task notices and nothing else. A person's text after a notice keeps the prompt.
+_NOTICES_ONLY = re.compile(r"(?:<task-notification>.*?</task-notification>\s*)+", re.S)
+
+
+def harness_event_kind(prompt: str) -> str | None:
+    """"notice" or "command" when the prompt is the harness speaking, not someone talking to
+    the agent: one or more background-task notices, or a bare slash-command re-entry. None
+    otherwise. Recall on these surfaced old notices of the same kind. Measured on Hearth's
+    store, 2026-11-16 to 12-13: 73% of recall queries were task notifications, and 9,892 of
+    the 9,922 transcript chunks they injected were themselves notification text."""
+    s = prompt.strip().strip("\ufeff\u200b").strip()
+    if _NOTICES_ONLY.fullmatch(s):
+        return "notice"
+    if _BARE_COMMANDS.fullmatch(s):
+        return "command"
+    return None
 
 
 def is_harness_event(prompt: str) -> bool:
-    """True when the prompt is the harness speaking, not someone talking to the agent: a
-    background task's completion notice, or a bare slash-command re-entry. Recall on these
-    surfaced old notices of the same kind. Measured on Hearth's store, 2026-11-16 to 12-13:
-    73% of recall queries were task notifications, and 9,892 of the 9,922 transcript chunks
-    they injected were themselves notification text."""
-    s = prompt.lstrip()
-    if s.startswith("<task-notification>"):
-        return True
-    return bool(_BARE_COMMANDS.fullmatch(s.strip()))
+    return harness_event_kind(prompt) is not None
 
 
 def read_hook_input() -> dict:
@@ -435,7 +443,14 @@ def main():
         return  # no output = no injection
 
     # The harness speaking (a task notice, a bare /loop re-entry): nothing to recall for.
-    if is_harness_event(prompt):
+    # One line per skip, without the prompt, so wrong skips can be counted.
+    kind = harness_event_kind(prompt)
+    if kind:
+        try:
+            import recall_usage
+            recall_usage.log_skip(kind)
+        except Exception:
+            pass
         return
 
     # Vector store must exist
