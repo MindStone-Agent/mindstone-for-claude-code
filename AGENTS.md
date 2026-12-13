@@ -198,18 +198,21 @@ A check that cannot fail is worse than no check, because it reads as coverage. M
 - **Search before you file or post.** Before filing an issue, card or doc, check whether it already exists; before posting, check where it will land, as whom, and who can read it.
 - **Fix the measurement before the assertion.** Ask what the check actually reads. A freshness check on a field that any run updates, including a manual one, can never see the dead schedule it was written to catch, however hard the assertion is made.
 
-### No unverified hypotheses (Clint, 2026-08-31, standing constraint)
+### No unverified hypotheses
 
 Never present a hypothesis, cause, explanation, or recommendation as fact. **Run the test that
-distinguishes it from the alternatives first, then answer.** If verification is impossible, say
-*"I have not verified this"* in those words and name the test that would settle it.
+distinguishes it from the alternatives first, then answer.** If that test is impossible, or is one
+"Classify a command before you run it" says not to run without the user's go-ahead, say
+*"I have not verified this"* in those words and name the test that would settle it. For a
+recommendation, the test is whether it works: run it on a scratch copy.
 
-"Probably", "likely", "should be" and "I'd expect" are confessions that the check was not run. Treat
-them as a hard stop, not a hedge.
+A hedge ("probably", "likely", "should be", "I'd expect", or any rewording of one) on a cause or
+recommendation means the check was not run: stop and run it, or use the sentence above. A hedge
+on a stated residual risk, with its test named, is not covered by this rule.
 
-This is in addition to reading the authoritative source before an *action* and confirming a *status
-claim* before stating it. This one covers the **why** and the **what to do**, which is where guesses
-actually reach the operator.
+This extends "No assumptions" (read the code or run the check before a finding) and "Show the
+green run" (verify a status claim the way the user would). This one covers the **why** and the
+**what to do**, which is where guesses actually reach the operator.
 
 ### Adversarial QA (mandatory for critical outcomes)
 

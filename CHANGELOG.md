@@ -9,12 +9,6 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 
 ## [Unreleased]
 
-### Added
-- **AGENTS.md: "No unverified hypotheses"** (Clint's standing rule of 2026-08-31): an agent runs the
-  test that tells a hypothesis from its alternatives before presenting a cause, explanation or
-  recommendation, or says "I have not verified this" and names the test that would settle it. The
-  rule had lived only as an uncommitted edit on one box since September.
-
 ### Fixed
 - **Checkpoint: a cut emoji no longer breaks embedding or locks the vector store** (#161): a
   transcript line cut inside an emoji's JSON escape decodes to an unpaired UTF-16 surrogate, which
@@ -56,6 +50,12 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   network call for any other session.
 
 ### Added
+- **No unverified hypotheses** (`AGENTS.md`) (#163): Clint's standing rule of 2026-08-31. An agent
+  runs the test that tells a hypothesis from its alternatives before presenting a cause, explanation
+  or recommendation as fact. If that test is impossible, or needs the user's go-ahead under
+  "Classify a command before you run it", it says "I have not verified this" and names the test. A
+  hedge on a cause or recommendation means the check was not run; a hedge on a stated residual risk,
+  with its test named, is not covered.
 - **Fleet activity layer** (`orchestrator/fleet/activity.py`, `fleet/redact.py`) ([synapse#31](https://github.com/MindStone-Agent/synapse/issues/31)):
   with `[fleet] activity = true`, every tool call is reported with a redacted input and output
   preview shaped per tool and capped (never the contents of files Read returns, or the user's prompts
