@@ -35,6 +35,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from transcript_mirror import mirror
+
 # Compute paths relative to this script's location.
 HOOK_FILE = Path(__file__).resolve()
 ORCHESTRATOR_DIR = HOOK_FILE.parent.parent
@@ -213,15 +215,10 @@ def archive_transcript(session_jsonl: Path) -> Path | None:
     uuid = session_jsonl.stem  # the session UUID (Claude Code's stable per-session name)
     archived_path = TRANSCRIPTS_DIR / f"{uuid}.jsonl"
 
-    # Copy only if the archive is older or missing (newer session data in source).
-    if archived_path.exists():
-        src_mtime = session_jsonl.stat().st_mtime
-        dst_mtime = archived_path.stat().st_mtime
-        if dst_mtime >= src_mtime:
-            return archived_path, False
-
-    shutil.copy2(session_jsonl, archived_path)
-    return archived_path, True
+    # Append only the bytes past the archive's end; a full copy only when the archive
+    # is not a prefix of the live file. Copying the whole file every turn end rewrote
+    # ~2.3 GB per turn on a long session (2026-12-12).
+    return archived_path, mirror(session_jsonl, archived_path)
 
 # ---------------------------------------------------------------------------
 # Vectorize
