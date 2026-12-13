@@ -9,6 +9,12 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 
 ## [Unreleased]
 
+### Added
+- **AGENTS.md: "No unverified hypotheses"** (Clint's standing rule of 2026-08-31): an agent runs the
+  test that tells a hypothesis from its alternatives before presenting a cause, explanation or
+  recommendation, or says "I have not verified this" and names the test that would settle it. The
+  rule had lived only as an uncommitted edit on one box since September.
+
 ### Fixed
 - **Checkpoint: a cut emoji no longer breaks embedding or locks the vector store** (#161): a
   transcript line cut inside an emoji's JSON escape decodes to an unpaired UTF-16 surrogate, which
