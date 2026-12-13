@@ -12,12 +12,16 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 ### Fixed
 - **Synapse digests fit in the hook's context** (#166): Claude Code caps a hook's context at
   10,000 characters and shows a 2 KB preview of anything longer. Hearth's session-start digest was
-  152 KB and a busy turn's 11.9 KB, so most of each never reached the agent. Both digests now render
-  through `hooks/synapse_digest.py`, which leaves out the agent's own posts, cuts each body (1,500
-  characters for a message addressed to the agent, 400 for other traffic), drops other traffic before
-  messages for the agent when the digest is still too long, and keeps it under 9,000 characters. Every
-  message left out is counted with the `synapse check` command that reads it. The session-start fetch
-  has no lower bound, so it also leaves out mentions older than 24 hours, and says how many.
+  152 KB, and a turn's digest 11.9 KB on a busy turn (14.5 KB on a new session's first turn), so most
+  of each never reached the agent. Both digests now render through `hooks/synapse_digest.py`, measured
+  in UTF-16 units as Claude Code counts: the agent's own posts are left out; each body is cut (1,500
+  characters for a message addressed to the agent, 400 for other traffic); when still too long, other
+  traffic goes first, then messages for the agent are cut shorter, then to a one-line stub, and only
+  then dropped. The cursor has already moved past what is left out, so every omission is counted per
+  channel (how many were addressed to the agent, how many were too old) with a `check --since`
+  command that prints exactly those messages again; `synapse check` gains `--mentions` and `--since`
+  for it. Session start also leaves out mentions older than 24 hours. A rendering error prints a short
+  notice with the count instead of nothing, and a message body can no longer close or open a digest.
 - **Recall: no lookup for the harness's own notices** (#165): per-turn recall ran on every prompt,
   including a background task's completion notice and a bare `/loop /synapse-watch` re-entry, and
   what it found for them was old notices of the same kind. On Hearth's store (2026-11-16 to 12-13),

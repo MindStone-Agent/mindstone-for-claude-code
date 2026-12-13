@@ -29,7 +29,7 @@ ORCHESTRATOR_DIR = HOOK_FILE.parent.parent
 sys.path.insert(0, str(ORCHESTRATOR_DIR.parent))
 sys.path.insert(0, str(HOOK_FILE.parent))
 
-from synapse_digest import render as render_digest  # noqa: E402
+from synapse_digest import render_or_fallback as render_digest  # noqa: E402
 
 # The startup fetch has no lower bound; mentions older than this are counted, not shown.
 SESSION_START_MAX_AGE_SECONDS = 24 * 3600
@@ -123,7 +123,8 @@ def main() -> int:
         wrapped = render_digest(
             "Synapse — unread mentions while you were away", per_channel, cfg.handle,
             max_age_seconds=SESSION_START_MAX_AGE_SECONDS,
-            header=lambda slug, n: f"## #{slug} — {n} mention(s)",
+            all_addressed=True, mentions_only=True,  # this fetch is mentions-only
+            header=lambda slug, n: f"## #{slug} — {n} mention(s) shown",
         )
         if not wrapped:
             return 0

@@ -51,6 +51,9 @@ def _flood():
     return msgs
 
 
+HISTORY = {"msgs": None}
+
+
 class FloodClient:
     def __init__(self, *a, **k):
         pass
@@ -59,12 +62,13 @@ class FloodClient:
         return [{"slug": "ch"}]
 
     def list_messages(self, slug, since=None, mentions_me=False, limit=50, order="asc"):
-        msgs = _flood()
+        msgs = HISTORY["msgs"] if HISTORY["msgs"] is not None else _flood()
         return Page(list(reversed(msgs)) if order == "desc" else msgs)
 
 
 @pytest.fixture
 def wired(monkeypatch, tmp_path):
+    monkeypatch.setitem(HISTORY, "msgs", None)
     monkeypatch.setattr(CONFIG, "HOME_SYNAPSE", tmp_path)
     pkg = sys.modules["orchestrator.integrations.synapse"]
     cfg = types.SimpleNamespace(
@@ -96,4 +100,37 @@ def test_a_flood_comes_out_under_the_hook_cap(wired, hook):
     assert len(ctx) <= HOOK_CAP
     assert "from me " not in ctx, "the agent's own post was shown"
     assert "from alice " in ctx, "a message addressed to the agent was dropped"
-    assert "more not shown here" in ctx and "`synapse check --channel ch" in ctx
+    assert "left out to stay under the hook limit" in ctx and "`check --channel ch" in ctx
+
+
+class AgedMsg(Msg):
+    def __init__(self, minutes_ago, body):
+        super().__init__(0, "alice", mentions=["me"])
+        self.created_at = (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat()
+        self.body = body
+
+
+def test_only_session_start_applies_the_age_limit(wired):
+    HISTORY["msgs"] = [AgedMsg(3 * 24 * 60, "THREE-DAYS-OLD"), AgedMsg(5, "FRESH")]
+    turn = wired("synapse_user_prompt_submit")
+    start = wired("synapse_session_start", session_id="s2")
+    assert "THREE-DAYS-OLD" in turn and "FRESH" in turn, "a turn must not age-filter: the cursor bounds it"
+    assert "FRESH" in start and "THREE-DAYS-OLD" not in start and "older than 24 h" in start
+
+
+@pytest.mark.parametrize("hook", ["synapse_user_prompt_submit", "synapse_session_start"])
+def test_a_rendering_error_still_reaches_the_agent(wired, hook, monkeypatch):
+    import synapse_digest
+    def boom(*a, **k):
+        raise RuntimeError("render broke")
+    monkeypatch.setattr(synapse_digest, "render", boom)
+    ctx = wired(hook)
+    assert "could not be rendered" in ctx and "check" in ctx
+
+
+def test_session_start_gives_a_group_mention_the_long_cap(wired):
+    group = AgedMsg(5, "g" * 3000)
+    group.mentioned_handles = ("reviewers",)  # the server resolved a group the agent is in
+    HISTORY["msgs"] = [group]
+    start = wired("synapse_session_start", session_id="s3")
+    assert "g" * 1500 in start, "a server-said mention was treated as chatter"

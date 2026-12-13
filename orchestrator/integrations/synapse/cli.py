@@ -27,7 +27,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .client import SynapseClient, SynapseError
+from .client import SynapseClient, SynapseError, cursor_before
 from .config import (
     CONFIG_PATH,
     HOME_SYNAPSE,
@@ -512,11 +512,24 @@ def cmd_check(args: argparse.Namespace) -> int:
     if not channel:
         _bail("synapse: no channel given and no channels configured")
         return 1
+    mentions = bool(getattr(args, "mentions", False))
+    since = getattr(args, "since", None)
+    if since:
+        # A timestamp (what a digest's note gives) becomes a cursor starting at it; anything
+        # else is passed through as a cursor.
+        try:
+            since = cursor_before(since)
+        except ValueError:
+            pass
     try:
+        # --since reads forward from a point (what a digest's "left out" note gives); without
+        # it, the newest --limit messages.
         page = client.list_messages(
             channel,
             limit=args.limit,
-            order="desc",
+            mentions_me=mentions,
+            since=since,
+            order="asc" if since else "desc",
         )
     except SynapseError as e:
         _bail(f"synapse: check failed ({e})")
@@ -524,8 +537,8 @@ def cmd_check(args: argparse.Namespace) -> int:
     if not page.messages:
         print(f"#{channel}: (no messages)")
         return 0
-    # API gave DESC; show oldest-first.
-    for m in reversed(page.messages):
+    # Show oldest-first either way.
+    for m in (page.messages if since else reversed(page.messages)):
         ts = _fmt_time(m.created_at)
         prefix = "@" if cfg.handle in m.mentioned_handles else " "
         print(f"{prefix} {ts} {m.sender_handle:>12s}: {m.body}")
@@ -693,6 +706,9 @@ def main(argv: list[str] | None = None) -> int:
     p_check = sub.add_parser("check", help="Show recent messages on a channel")
     p_check.add_argument("--channel")
     p_check.add_argument("--limit", type=int, default=20)
+    p_check.add_argument("--mentions", action="store_true",
+                         help="Only messages that mention you (what the hooks fetch)")
+    p_check.add_argument("--since", help="Only messages after this timestamp, oldest first")
 
     p_fetch = sub.add_parser(
         "fetch", help="Fetch since-cursor (hook-friendly JSON output)"

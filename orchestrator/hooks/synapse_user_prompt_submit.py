@@ -27,7 +27,7 @@ ORCHESTRATOR_DIR = HOOK_FILE.parent.parent
 sys.path.insert(0, str(ORCHESTRATOR_DIR.parent))
 sys.path.insert(0, str(HOOK_FILE.parent))
 
-from synapse_digest import render as render_digest  # noqa: E402
+from synapse_digest import render_or_fallback as render_digest  # noqa: E402
 
 # Per-session cursors: see integrations/synapse/state.py. Each Claude Code
 # session keeps its own cursor so one session consuming a mention does not hide
@@ -181,8 +181,12 @@ def main() -> int:
         if session_id and seeded:
             write_session_cursors(cfg, session_id, session_cursors)
 
-        # Under the hook's context cap, without the agent's own posts (synapse_digest).
-        wrapped = render_digest("Synapse — new mentions since last turn", per_channel, cfg.handle)
+        # Under the hook's context cap, without the agent's own posts (synapse_digest). In
+        # mentions-only mode every message came back as a mention, groups included.
+        wrapped = render_digest(
+            "Synapse — new mentions since last turn", per_channel, cfg.handle,
+            all_addressed=cfg.digest_mentions_only, mentions_only=cfg.digest_mentions_only,
+        )
         if not wrapped:
             return 0
         _emit(wrapped)
