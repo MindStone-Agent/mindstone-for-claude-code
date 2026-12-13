@@ -15,8 +15,10 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   end. On a long session that is a full rewrite each time: a 2.3 GB session at about 450 turn ends a
   day wrote roughly 1 TB a day. Both hooks now share `hooks/transcript_mirror.py`, which appends only
   the bytes past the archive's end and copies in full only when the archive is no longer a prefix of
-  the live file (checked on its last 64 KB). It copies up to the size it read and stamps the mtime
-  it read, so bytes written during the copy are taken on the next call.
+  the live file (checked on its first and last 64 KB). Writers are serialized with a lock beside the
+  archive, and an append writes at the offset it checked, so the Stop hook, PreCompact, the watchdog
+  and /checkpoint running at once cannot duplicate bytes. Both paths copy exactly the size they read
+  and stamp the mtime they read, so bytes written during the copy are taken on the next call.
 - **Checkpoint: a cut emoji no longer breaks embedding or locks the vector store** (#161): a
   transcript line cut inside an emoji's JSON escape decodes to an unpaired UTF-16 surrogate, which
   neither the embedder nor SQLite can encode. The embedder and the store's upsert now replace it with
