@@ -17,6 +17,15 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   process builds the same text and prints one page of at most 9,500 characters, with admission
   sized to what the pages hold. Re-run bootstrap to pick up the new hook entries. See
   docs/design/context-budget-and-memory-tiering.md §4.6.
+- **Transcript archive: append the new bytes, don't re-copy the session** (#164): the Stop and
+  PreCompact hooks copied the whole live session JSONL into `orchestrator/transcripts/` at every turn
+  end. On a long session that is a full rewrite each time: a 2.3 GB session at about 450 turn ends a
+  day wrote roughly 1 TB a day. Both hooks now share `hooks/transcript_mirror.py`, which appends only
+  the bytes past the archive's end and copies in full only when the archive is no longer a prefix of
+  the live file (checked on its first and last 64 KB). Writers are serialized with a lock beside the
+  archive, and an append writes at the offset it checked, so the Stop hook, PreCompact, the watchdog
+  and /checkpoint running at once cannot duplicate bytes. Both paths copy exactly the size they read
+  and stamp the mtime they read, so bytes written during the copy are taken on the next call.
 - **Recall: no lookup for the harness's own notices** (#165): per-turn recall ran on every prompt,
   including a background task's completion notice and a bare `/loop /synapse-watch` re-entry, and
   what it found for them was old notices of the same kind. On Hearth's store (2026-11-16 to 12-13),
@@ -66,6 +75,12 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   network call for any other session.
 
 ### Added
+- **No unverified hypotheses** (`AGENTS.md`) (#163): Clint's standing rule of 2026-08-31. An agent
+  runs the test that tells a hypothesis from its alternatives before presenting a cause, explanation
+  or recommendation as fact. If that test is impossible, or needs the user's go-ahead under
+  "Classify a command before you run it", it says "I have not verified this" and names the test. A
+  hedge on a cause or recommendation means the check was not run; a hedge on a stated residual risk,
+  with its test named, is not covered.
 - **Fleet activity layer** (`orchestrator/fleet/activity.py`, `fleet/redact.py`) ([synapse#31](https://github.com/MindStone-Agent/synapse/issues/31)):
   with `[fleet] activity = true`, every tool call is reported with a redacted input and output
   preview shaped per tool and capped (never the contents of files Read returns, or the user's prompts
