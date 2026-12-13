@@ -94,8 +94,16 @@ TIER_LOG = 70        # continuity tail
 LAST_ASSEMBLY: dict = {}
 
 
+# Paged output (see PAGE_CHARS). When set, the budget is what the pages can hold after the
+# handoff, and the clock assembly sees is frozen so every page's process builds the same text.
+PAGE_BUDGET: int | None = None
+NOW_OVERRIDE: datetime | None = None
+
+
 def context_budget_chars() -> int:
-    """Effective budget: env override wins, else the measured default."""
+    """Effective budget: the page capacity in paged mode, else env override, else the default."""
+    if PAGE_BUDGET is not None:
+        return PAGE_BUDGET
     raw = os.environ.get("MS4CC_CONTEXT_BUDGET_CHARS")
     if raw:
         try:
@@ -456,7 +464,7 @@ def assemble_context(active_projects: set) -> str:
     and cannot even read the error explaining why. See §4.3 of
     docs/design/context-budget-and-memory-tiering.md.
     """
-    now = datetime.now(tz=timezone.utc)
+    now = NOW_OVERRIDE or datetime.now(tz=timezone.utc)
     items: list[dict] = []
     # Resolved once, up front: the index tier needs it to size its allocation
     # BEFORE admission runs, not just at the admission step.
@@ -1242,6 +1250,76 @@ def _self_test() -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Paged output
+# ---------------------------------------------------------------------------
+# Claude Code caps a hook's additionalContext at 10,000 characters; anything longer is
+# saved to a file and the model sees a 2 KB preview. Identity, user, the constitution and
+# the handoff together run past 30,000, so one SessionStart hook cannot carry them: on
+# Hearth's box the single output was 94 KB and only its preview reached the agent
+# (2026-12-13). The settings fragment therefore registers this hook several times with
+# `--page k/n`. Every process builds the same text (same files, the clock frozen to the
+# hour) and prints only page k of it; a page past the end prints nothing.
+PAGE_CHARS = 9500          # leaves room for the part header under the 10,000 cap
+PAGE_SLACK = 1500          # headings, separators and notices the budget doesn't count
+
+
+def parse_page_arg(argv: list[str]) -> tuple[int, int] | None:
+    """(k, n) from `--page k/n` or `--page=k/n`, or None when absent or malformed."""
+    for i, arg in enumerate(argv):
+        if arg == "--page" and i + 1 < len(argv):
+            value = argv[i + 1]
+        elif arg.startswith("--page="):
+            value = arg.split("=", 1)[1]
+        else:
+            continue
+        try:
+            k, n = (int(x) for x in value.split("/", 1))
+        except ValueError:
+            return None
+        return (k, n) if 1 <= k <= n else None
+    return None
+
+
+def paginate(text: str, n: int, size: int = PAGE_CHARS) -> list[str]:
+    """Split text into at most n pages of at most `size` characters, breaking only between
+    lines (a single line longer than a page is split inside it). Nothing is lost when the
+    text fits; when it doesn't, the last page ends by saying how much was left out."""
+    pages: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for line in text.split("\n"):
+        while len(line) > size:
+            if cur:
+                pages.append("\n".join(cur))
+                cur, cur_len = [], 0
+            pages.append(line[:size])
+            line = line[size:]
+        extra = len(line) + (1 if cur else 0)
+        if cur and cur_len + extra > size:
+            pages.append("\n".join(cur))
+            cur, cur_len = [line], len(line)
+        else:
+            cur.append(line)
+            cur_len += extra
+    if cur:
+        pages.append("\n".join(cur))
+    if len(pages) <= n:
+        return pages
+    left_out = sum(len(p) + 1 for p in pages[n - 1:])
+    notice = (f"\n[MS4CC: about {left_out:,} characters of session context did not fit in {n} parts. "
+              f"The full sources are {IDENTITY_FILE}, {USER_FILE}, {HANDOFF_PATH} and the memory "
+              f"files in {MEMORY_DIR}; read what you need.]")
+    last = pages[n - 1][: max(0, size - len(notice))]
+    return pages[: n - 1] + [last + notice]
+
+
+def page_wrapper(page: str, k: int, n: int) -> str:
+    return (f'<session-context part="{k}/{n}">\n'
+            f"{page}\n"
+            "</session-context>")
+
+
 def main():
     if "--self-test" in sys.argv:
         sys.exit(_self_test())
@@ -1251,6 +1329,13 @@ def main():
     source = str(hook_input.get("source") or hook_input.get("matcher") or "").lower()
     cwd = os.getcwd()
     active_projects = infer_active_projects(cwd)
+
+    page = parse_page_arg(sys.argv)
+    handoff = handoff_block(source) if source in ("compact", "resume", "startup") else ""
+    if page:
+        global PAGE_BUDGET, NOW_OVERRIDE
+        PAGE_BUDGET = max(0, page[1] * PAGE_CHARS - len(handoff) - PAGE_SLACK)
+        NOW_OVERRIDE = datetime.now(tz=timezone.utc).replace(minute=0, second=0, microsecond=0)
 
     if not IDENTITY_FILE.exists():
         context = first_run_invitation()
@@ -1293,18 +1378,23 @@ def main():
     # (startup), or a --resume. All three benefit from the pre-boundary self's
     # "first action on resume" pointer; only the framing differs (see handoff_block).
     # `clear` is intentionally excluded: /clear means "give me a clean slate."
-    if source in ("compact", "resume", "startup"):
-        handoff = handoff_block(source)
-        if handoff:
-            wrapped = handoff + "\n\n" + wrapped
+    if handoff:
+        wrapped = handoff + "\n\n" + wrapped
 
     # Deferred "embed after compact" stays COMPACT-ONLY: it re-embeds the archived
     # pre-compaction transcript (post-compaction the live JSONL is the lossy summary,
     # so the archive is the only full copy). On startup/resume the normal
     # /checkpoint + session_end path owns embedding, so kicking it here would be
     # redundant work on the critical path.
-    if source == "compact":
-        kick_deferred_embed()
+    if source == "compact" and (not page or page[0] == 1):
+        kick_deferred_embed()  # once, not once per page
+
+    if page:
+        k, n = page
+        pages = paginate(wrapped, n)
+        if k > len(pages):
+            return  # this part has nothing to carry
+        wrapped = page_wrapper(pages[k - 1], k, len(pages))
 
     # Emit in Claude Code's hook output format.
     output = {

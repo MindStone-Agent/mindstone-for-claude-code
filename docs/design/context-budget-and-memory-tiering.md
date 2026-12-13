@@ -218,6 +218,28 @@ If something must be dropped, the choice is explicit and recorded. `sorted(glob)
 Count **after** admission, not before. `42 of 51 (9 deferred to recall)`, never a total that was
 computed before the cut.
 
+### 4.6 Paged output: the hook context cap (2026-12-13)
+
+Claude Code caps a hook's `additionalContext` at 10,000 characters. A longer output is saved to
+a file and the model sees a 2 KB preview. On Hearth's box the single SessionStart output was
+94 KB, so identity, user and the constitution reached the agent only as that preview; the
+80,000-character budget above assumed the whole block was injected.
+
+The settings fragment now registers `session_start.py` six times, as `--page 1/6` through
+`--page 6/6`. Each process:
+
+1. builds the same text: the handoff, then the `<orchestrator-context>` block, with ranking's
+   clock frozen to the hour so the separate processes agree;
+2. admits items against what the pages hold (`6 × PAGE_CHARS`, minus the handoff and a margin),
+   so narrative bodies and the tail of the index are deferred by the rules above rather than cut
+   off by the page split;
+3. splits the text between lines into pages of at most `PAGE_CHARS` (9,500) and prints only its
+   own page, wrapped as `<session-context part="k/n">`; a page past the end prints nothing.
+
+Measured on Hearth's store: six pages of 9,167 to 9,546 characters, the constitution complete
+(44/44), narratives deferred to disk and recall, the index rationed to the last page. Without
+`--page`, the hook prints one block as before.
+
 ## 5. Sequencing — retrieval reliability comes first
 
 **Do not move any branch to invariant-only injection before its retrieval is trustworthy.**

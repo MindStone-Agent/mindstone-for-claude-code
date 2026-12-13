@@ -10,6 +10,13 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 ## [Unreleased]
 
 ### Fixed
+- **Session start context reaches the agent in pages under the hook cap** (#167): Claude Code caps
+  a hook's context at 10,000 characters and shows a 2 KB preview of anything longer. The single
+  SessionStart output was 94 KB on Hearth's box, so identity, user and the constitution arrived
+  only as that preview. The fragment now registers the hook six times (`--page 1/6` … `6/6`); each
+  process builds the same text and prints one page of at most 9,500 characters, with admission
+  sized to what the pages hold. Re-run bootstrap to pick up the new hook entries. See
+  docs/design/context-budget-and-memory-tiering.md §4.6.
 - **Recall: no lookup for the harness's own notices** (#165): per-turn recall ran on every prompt,
   including a background task's completion notice and a bare `/loop /synapse-watch` re-entry, and
   what it found for them was old notices of the same kind. On Hearth's store (2026-11-16 to 12-13),
