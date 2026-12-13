@@ -222,6 +222,17 @@ def collect(memories) -> list[dict]:
     return out
 
 
+def roster_floor(memories) -> int:
+    """The allocation that lists every memory's name, with the name-only footnote: what the
+    index needs before any narrative body is admitted (#168). It is the same arithmetic
+    build_index uses, so an index given at least this much drops descriptions, never names."""
+    entries = collect(memories)
+    if not entries:
+        return 0
+    return (len(HEADER) + 1 + sum(len(_name_line(e["name"])) + 1 for e in entries)
+            + _FOOTNOTE_RESERVE)
+
+
 def build_index(memories, allocation: int, *, width: int = ENTRY_WIDTH) -> tuple[str, dict]:
     """Render the injected catalogue within `allocation` chars.
 

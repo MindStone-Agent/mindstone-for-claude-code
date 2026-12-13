@@ -272,6 +272,13 @@ of 8,219 to 9,532 units, the constitution complete (44/44), PreCompact's recent 
 heading present, narratives deferred to disk and recall, all 268 index entries listed (61 with
 their description, 207 by name); all six processes together took 0.10 seconds. Without `--page`, the hook prints one block as before.
 
+**The index under the paged budget (#168).** The index's share of the budget (40%) caps its
+descriptions, never its names. Its allocation is at least the full name roster with the name-only
+footnote (`memory_index.roster_floor`), still capped by what is left after identity, the user and
+the constitution. So narrative bodies are admitted only after every memory's name is listed, and
+only a store whose names alone don't fit in what is left lists fewer, with the count, and then
+admits no narrative body.
+
 **Rolling back.** The six entries come from the fragment, not the hook. Rolling the hook back to a
 version without `--page` while the six entries stay in settings.json prints the whole block six
 times and starts the deferred embed six times after a compaction; re-run `./orchestrator/bootstrap.sh`
