@@ -12,8 +12,8 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 ### Fixed
 - **Every memory's name is listed before any narrative body** (#169, fixes #168): with the paged budget
   (#167), the index's 40% share could cost less than the names alone, so a session on a large
-  store hid some memory names while the room left went to narrative bodies (on a 740-memory test
-  store, 154 names hidden while 9 bodies were admitted). The index allocation is now at least the
+  store hid some memory names while the room left went to narrative bodies (on one synthetic
+  740-memory store, 154 names hidden while 9 bodies were admitted). The index allocation is now at least the
   full name roster with its footnote, still capped by what is left after identity, the user and
   the constitution; the share caps only the descriptions. A store whose names alone don't fit
   lists fewer, with the count, and admits no narrative body.

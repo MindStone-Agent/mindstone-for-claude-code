@@ -669,9 +669,15 @@ def assemble_context(active_projects: set) -> str:
     admitted: list[dict] = []
     omitted: list[dict] = []
     used = 0
+    # #168: no narrative body while any memory's name is unlisted. The allocation alone can't
+    # promise it: the index stops at the first name that doesn't fit, and a short body can still
+    # fit in the few characters that leaves. A required item is never held back.
+    names_hidden = bool(index_stats.get("unlisted"))
     for item in sorted(items, key=lambda i: i["tier"]):
         cost = len(item["text"]) + (len(SEP) if admitted else 0)
-        if item["required"] or used + cost <= budget:
+        if names_hidden and item["tier"] == TIER_CRITICAL and not item["required"]:
+            omitted.append(item)
+        elif item["required"] or used + cost <= budget:
             admitted.append(item)
             used += cost
         else:
