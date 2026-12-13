@@ -7,6 +7,7 @@ hooks have already moved their cursors past it."""
 from __future__ import annotations
 
 import base64
+import copy
 import io
 import re
 import shlex
@@ -208,8 +209,12 @@ class History:
                 nxt = base64.urlsafe_b64encode(f"{key(last)[0].isoformat()}|{last.id}".encode()).decode().rstrip("=")
             return types.SimpleNamespace(messages=rows, head_cursor=rows[-1].created_at if rows else None, next_cursor=nxt)
         else:
+            more = len(rows) > limit
             rows = rows[-limit:][::-1] if order == "desc" else rows[:limit]
-        return types.SimpleNamespace(messages=rows, head_cursor=rows[-1].created_at if rows else None, next_cursor=None)
+            nxt = None
+            if more and rows:  # the server also returns a cursor here; check prints it only with --since
+                nxt = base64.urlsafe_b64encode(f"{rows[-1].created_at}|{rows[-1].id}".encode()).decode().rstrip("=")
+            return types.SimpleNamespace(messages=rows, head_cursor=rows[-1].created_at if rows else None, next_cursor=nxt)
 
 
 def _run_check(command: str, history: History) -> str:
@@ -400,6 +405,8 @@ def test_check_prints_how_to_get_the_next_page():
     nxt = re.search(r"\(more: run again with --since (\S+)\)", printed).group(1)
     printed2 = _run_check(f"--channel ops --mentions --since {nxt} --limit 10", History(msgs))
     assert "P009" in printed and "P010" in printed2 and "P009" not in printed2
+    # Without --since the page is the newest, read newest first: there is no next page to name.
+    assert "(more:" not in _run_check("--channel ops --mentions --limit 5", History(msgs))
 
 
 def test_every_line_break_character_is_indented():
@@ -415,3 +422,23 @@ def test_the_fallback_stays_small_with_a_huge_slug(monkeypatch):
     monkeypatch.setattr(sd, "render", boom)
     out = sd.render_or_fallback("Synapse — test", [("s" * 12000, [Msg("bob", "a")])], "me")
     assert sd.units(out) < 1000
+
+
+def test_a_channel_given_twice_renders_once():
+    a = [Msg("alice", f"A{i}", minutes_ago=50 - i, mentions=["me"]) for i in range(6)]
+    st1 = {}
+    once = sd.render("Synapse — test", [("ops", a)], "me", now=NOW, _stats=st1)
+    st2 = {}
+    # A second fetch returns new objects for the same messages: same ids, not the same objects.
+    twice = sd.render("Synapse — test", [("ops", a), ("ops", [copy.copy(m) for m in a])], "me", now=NOW, _stats=st2)
+    assert twice == once and twice.count("## #ops") == 1 and twice.count("**alice**: A3") == 1
+    assert st2["estimate"] == st2["actual"]
+
+
+def test_a_channel_given_twice_with_different_messages_shows_the_union_oldest_first():
+    a = [Msg("alice", f"N{i:02d}", minutes_ago=60 - i, mentions=["me"]) for i in range(0, 12, 2)]
+    b = [Msg("bob", f"N{i:02d}", minutes_ago=60 - i, mentions=["me"]) for i in range(1, 12, 2)]
+    out = render([("ops", a), ("ops", b)])
+    assert out.count("## #ops") == 1
+    shown = re.findall(r": (N\d\d)", out)
+    assert shown == [f"N{i:02d}" for i in range(12)], shown

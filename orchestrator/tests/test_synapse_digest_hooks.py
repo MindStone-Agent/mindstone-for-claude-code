@@ -146,3 +146,17 @@ def test_only_a_mentions_only_fetch_adds_mentions_to_the_recovery_command(wired)
     start_cmds = re.findall(r"`check --channel ch[^`]*--limit \d+`", start.split("_Not shown here:_", 1)[1])
     assert turn_cmds and all("--mentions" not in c for c in turn_cmds)
     assert start_cmds and all("--mentions" in c for c in start_cmds)
+
+
+def test_session_start_fetches_a_channel_listed_twice_once(wired, monkeypatch):
+    cfg = sys.modules["orchestrator.integrations.synapse"].load_config()
+    monkeypatch.setattr(cfg, "channels", ("ch", "ch"))
+    calls = []
+    real = FloodClient.list_messages
+    def counted(self, slug, **kw):
+        calls.append(slug)
+        return real(self, slug, **kw)
+    monkeypatch.setattr(FloodClient, "list_messages", counted)
+    ctx = wired("synapse_session_start")
+    assert calls == ["ch"], calls
+    assert "could not be rendered" not in ctx and ctx.count("## #ch") == 1 and "from alice " in ctx

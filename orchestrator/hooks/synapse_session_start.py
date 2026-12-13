@@ -84,7 +84,7 @@ def main() -> int:
         session_cursors = load_session_cursors(cfg, session_id) if session_id else {}
 
         per_channel: list[tuple[str, list]] = []
-        for slug in cfg.channels:
+        for slug in dict.fromkeys(cfg.channels):  # a channel listed twice is fetched once
             try:
                 page = client.list_messages(
                     slug,

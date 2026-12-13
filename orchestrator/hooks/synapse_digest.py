@@ -109,6 +109,11 @@ def _order_key(message, now: datetime):
     return (_parse(getattr(message, "created_at", None)) or now, mid, str(getattr(message, "created_at", "")))
 
 
+def _identity(message):
+    mid = getattr(message, "id", None)
+    return ("id", str(mid)) if mid is not None else ("object", id(message))
+
+
 _TAG = re.compile(r"<\s*(/?)\s*synapse-digest", re.IGNORECASE)
 # Every character a reader may take as a line break.
 _BREAKS = re.compile("\r\n|[\r\n\v\f\x85\u2028\u2029]")
@@ -162,10 +167,23 @@ def render(
     entries: list[dict] = []
     fetched: dict[str, list] = {}
     too_old: dict[str, list] = {}
-    order: list[str] = []
+    # A slug given twice (a channel listed twice in the config) is one channel: its
+    # messages are merged by id, so none shows twice and every one keeps its key.
+    folded: dict[str, list] = {}
     for slug, messages in channels:
+        if slug not in folded:
+            folded[slug] = list(messages)
+            continue
+        seen = {_identity(m) for m in folded[slug]}
+        for m in messages:
+            if _identity(m) not in seen:
+                seen.add(_identity(m))
+                folded[slug].append(m)
+        folded[slug].sort(key=lambda m: _order_key(m, now))
+    order: list[str] = []
+    for slug, messages in folded.items():
         order.append(slug)
-        fetched[slug] = list(messages)
+        fetched[slug] = messages
         for m in messages:
             if _is_own(m, handle):
                 continue
