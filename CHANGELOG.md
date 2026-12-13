@@ -17,6 +17,20 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   process builds the same text and prints one page of at most 9,500 characters, with admission
   sized to what the pages hold. Re-run bootstrap to pick up the new hook entries. See
   docs/design/context-budget-and-memory-tiering.md §4.6.
+- **Synapse digests fit in the hook's context** (#166): Claude Code caps a hook's context at
+  10,000 characters and shows a 2 KB preview of anything longer. Hearth's session-start digest was
+  152 KB, and a turn's digest 11.9 KB on a busy turn (14.5 KB on a new session's first turn), so most
+  of each never reached the agent. Both digests now render through `hooks/synapse_digest.py`, measured
+  in UTF-16 units as Claude Code counts: the agent's own posts are left out; each body is cut (1,500
+  characters for a message addressed to the agent, 400 for other traffic); when still too long, other
+  traffic goes first, then messages for the agent are cut shorter, then to a one-line stub, and only
+  then dropped. The cursor has already moved past what is left out, so every omission is counted per
+  channel (how many were addressed to the agent, how many were too old) with a `check --since`
+  command that prints them again, starting at the first one left out (a server cursor built from that
+  message's time and id, so messages sharing a timestamp are not missed); `synapse check` gains
+  `--mentions` and `--since` for it. Session start also leaves out mentions older than 24 hours. A
+  rendering error prints a short notice with the count instead of nothing, and a message body can no
+  longer close or open a digest or start a line that reads as another message or channel header.
 - **Transcript archive: append the new bytes, don't re-copy the session** (#164): the Stop and
   PreCompact hooks copied the whole live session JSONL into `orchestrator/transcripts/` at every turn
   end. On a long session that is a full rewrite each time: a 2.3 GB session at about 450 turn ends a
