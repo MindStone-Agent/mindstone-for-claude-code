@@ -118,7 +118,10 @@ HANDOFF_STATE_FILE = ORCHESTRATOR_DIR / "transcripts" / ".handoff_state.json"
 # "/checkpoint". Free text after the command ("/loop 5m check the deploy") is a request, not this.
 _BARE_COMMANDS = re.compile(r"/[\w:.-]+(?:\s+/[\w:.-]+)*")
 # One or more task notices and nothing else. A person's text after a notice keeps the prompt.
-_NOTICES_ONLY = re.compile(r"(?:<task-notification>.*?</task-notification>\s*)+", re.S)
+# The inner token cannot cross a closing tag, so a run of notices followed by a person's
+# words fails in linear time, not 2^n (a lazy .*? here backtracked past 60 s at ~28 notices).
+_NOTICES_ONLY = re.compile(
+    r"(?:<task-notification>(?:(?!</task-notification>).)*</task-notification>\s*)+", re.S)
 
 
 def harness_event_kind(prompt: str) -> str | None:

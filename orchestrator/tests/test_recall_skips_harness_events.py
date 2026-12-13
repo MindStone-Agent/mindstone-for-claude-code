@@ -62,6 +62,18 @@ def test_people_are_not_harness_events(prompt):
     assert not ups.is_harness_event(prompt)
 
 
+def test_many_notices_then_a_person_is_classified_fast():
+    import time
+    s = (NOTICE + "\n") * 24 + "Also, can you check the deploy?"
+    t0 = time.perf_counter()
+    assert ups.harness_event_kind(s) is None
+    assert time.perf_counter() - t0 < 0.5, "catastrophic backtracking in _NOTICES_ONLY"
+
+
+def test_many_notices_alone_are_still_a_notice():
+    assert ups.harness_event_kind((NOTICE + "\n") * 40) == "notice"
+
+
 @pytest.fixture
 def wired(monkeypatch, tmp_path):
     """main() with stdin, the watchdog, the handoff check and recall replaced by recorders,
