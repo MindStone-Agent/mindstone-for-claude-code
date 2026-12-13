@@ -10,6 +10,15 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 ## [Unreleased]
 
 ### Fixed
+- **Recall: no lookup for the harness's own notices** (#165): per-turn recall ran on every prompt,
+  including a background task's completion notice and a bare `/loop /synapse-watch` re-entry, and
+  what it found for them was old notices of the same kind. On Hearth's store (2026-11-16 to 12-13),
+  73% of recall queries were task notifications, and 9,892 of the 9,922 transcript chunks they
+  injected were notification text. A prompt that is only task notices, or only slash commands, now
+  skips recall; the watchdog and the context handoff still run on it, and `recall_usage.jsonl` gets
+  one `auto-skip` line with the kind and no prompt text, so wrong skips can be counted. A person's
+  prompt, a teammate's message, a slash command with free text after it, and a person's words after
+  a notice still get recall.
 - **Checkpoint: a cut emoji no longer breaks embedding or locks the vector store** (#161): a
   transcript line cut inside an emoji's JSON escape decodes to an unpaired UTF-16 surrogate, which
   neither the embedder nor SQLite can encode. The embedder and the store's upsert now replace it with
