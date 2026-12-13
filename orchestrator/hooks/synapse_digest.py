@@ -14,19 +14,26 @@ DIGEST_MAX_CHARS, counted in UTF-16 code units as Claude Code (JavaScript) count
   messages addressed to the agent are cut shorter, then to a one-line stub, and
   only then dropped, oldest first;
 - everything left out is counted per channel (how many were addressed to the
-  agent, how many were too old) with a `check --since` command that prints exactly
-  those messages again. The hooks have already moved their cursors past them, so
-  that command is the way back.
+  agent, how many were too old) with a `check --since` command that prints them
+  again, starting at the first one left out. The hooks have already moved their
+  cursors past them, so that command is the way back.
 
-A digest never raises past `render`'s caller: the hooks catch, print a short
-fallback, and keep their cursors (see the hooks).
+Rendering errors are caught by render_or_fallback, which prints the count and the
+command instead; the cursors have still moved, so the command is still the way back.
+Cost: the fit loop is about linear in messages; the hooks fetch at most
+limit_per_channel per channel.
 """
 
 from __future__ import annotations
 
+import base64
+import bisect
+import re
+import shlex
 import sys
 import traceback
-from datetime import datetime, timedelta, timezone
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
@@ -36,11 +43,13 @@ FOR_ME_SHORT_BODY_CHARS = 600
 FOR_ME_STUB_CHARS = 120
 OTHER_BODY_CHARS = 400
 MAX_NOTE_LINES = 12
+MAX_FALLBACK_CHANNELS = 5
+SERVER_MAX_LIMIT = 200  # synapse api/routes/messages.py: limit le=200
 BROADCAST_HANDLES = frozenset({"family", "channel", "all", "everyone", "here"})
 
 # No `synapse` binary is installed; this is the runnable form, from the install root.
 _ROOT = Path(__file__).resolve().parents[2]
-CHECK_COMMAND = f"cd {_ROOT} && orchestrator/.venv/bin/python -m orchestrator.integrations.synapse check"
+CHECK_COMMAND = f"cd {shlex.quote(str(_ROOT))} && orchestrator/.venv/bin/python -m orchestrator.integrations.synapse check"
 
 
 def units(s: str) -> int:
@@ -67,15 +76,41 @@ def _parse(created_at) -> datetime | None:
     return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
 
 
-def _just_before(created_at) -> str | None:
-    """The --since value that starts at this message: its own timestamp. `check` turns it
-    into a cursor that includes every message at exactly that time (cursor_before)."""
-    return str(created_at) if _parse(created_at) is not None else None
+def _since_for(message) -> str | None:
+    """The --since value that starts at this message.
+
+    With a UUID id, a server cursor at (its time, its id minus one): `since` is strict on
+    (created_at, id), so this includes the message and everything after it, even when
+    several messages share its timestamp (synapse api/cursors.py). Otherwise its
+    timestamp, which `check` turns into a cursor at that time.
+    """
+    ts = _parse(getattr(message, "created_at", None))
+    if ts is None:
+        return None
+    try:
+        before = uuid.UUID(int=uuid.UUID(str(message.id)).int - 1)
+    except (AttributeError, ValueError, TypeError):
+        return str(message.created_at)
+    raw = f"{ts.isoformat()}|{before}"
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _order_key(message, now: datetime):
+    try:
+        mid = uuid.UUID(str(message.id)).int
+    except (AttributeError, ValueError, TypeError):
+        mid = 0
+    return (_parse(getattr(message, "created_at", None)) or now, mid, str(getattr(message, "created_at", "")))
+
+
+_TAG = re.compile(r"<\s*(/?)\s*synapse-digest", re.IGNORECASE)
 
 
 def _escape(body: str) -> str:
-    # A body must not be able to close the digest or open a new one.
-    return body.replace("</synapse-digest", "&lt;/synapse-digest").replace("<synapse-digest", "&lt;synapse-digest")
+    # A body must not close or open the digest, or start a line that reads as another
+    # message or channel header: its continuation lines are indented.
+    body = _TAG.sub(lambda m: "&lt;" + m.group(1) + "synapse-digest", body)
+    return body.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\n    ")
 
 
 def _cut(body: str, cap: int, pointer: str) -> str:
@@ -133,27 +168,36 @@ def render(
             entries.append({"slug": slug, "m": m, "mine": mine,
                             "cap": FOR_ME_BODY_CHARS if mine else OTHER_BODY_CHARS})
     dropped: dict[str, list] = {}
+    # Ordering keys are computed once; each channel's keys are kept sorted, so the
+    # recovery window is a bisect, not a scan.
+    key_of = {id(m): _order_key(m, now) for msgs in fetched.values() for m in msgs}
+    sorted_keys = {slug: sorted(key_of[id(m)] for m in fetched[slug]) for slug in order}
+    old_first = {slug: min((key_of[id(m)] for m in too_old[slug])) for slug in too_old}
+    old_first_msg = {slug: min(too_old[slug], key=lambda m: key_of[id(m)]) for slug in too_old}
+    drop_first: dict[str, dict] = {}
 
     def line(e: dict) -> str:
         m = e["m"]
-        since = _just_before(m.created_at)
+        since = _since_for(m)
         pointer = f"--channel {e['slug']}{flag} --since {since} --limit 1" if since else f"--channel {e['slug']}{flag}"
-        body = _escape(str(m.body or ""))
-        return f"- [{m.created_at}] **{m.sender_handle}**: {_cut(body, e['cap'], pointer)}"
+        return f"- [{m.created_at}] **{m.sender_handle}**: {_cut(_escape(str(m.body or '')), e['cap'], pointer)}"
 
     def notes() -> list[str]:
         out = []
         for slug in order:
-            lost = [d["m"] for d in dropped.get(slug, [])] + too_old.get(slug, [])
-            if not lost:
+            if not dropped.get(slug) and not too_old.get(slug):
                 continue
-            first = min(lost, key=lambda m: (_parse(m.created_at) or now, str(m.created_at)))
-            since = _just_before(first.created_at)
-            first_ts = _parse(first.created_at)
-            window = sum(1 for m in fetched[slug]
-                         if first_ts is None or (_parse(m.created_at) or now) >= first_ts)
-            cmd = (f"`check --channel {slug}{flag} --since {since} --limit {window + 5}`" if since
-                   else f"`check --channel {slug}{flag} --limit {len(fetched[slug]) + 5}`")
+            cands = []
+            if slug in drop_first:
+                cands.append((key_of[id(drop_first[slug]["m"])], drop_first[slug]["m"]))
+            if slug in old_first:
+                cands.append((old_first[slug], old_first_msg[slug]))
+            start, first = min(cands, key=lambda c: c[0])
+            since = _since_for(first)
+            window = len(sorted_keys[slug]) - bisect.bisect_left(sorted_keys[slug], start)
+            limit = min(window + 5, SERVER_MAX_LIMIT)
+            cmd = (f"`check --channel {slug}{flag} --since {since} --limit {limit}`" if since
+                   else f"`check --channel {slug}{flag} --limit {min(len(fetched[slug]) + 5, SERVER_MAX_LIMIT)}`")
             parts = []
             if dropped.get(slug):
                 mine = sum(1 for d in dropped[slug] if d["mine"])
@@ -161,7 +205,8 @@ def render(
                              + (f" ({mine} addressed to you)" if mine else ""))
             if too_old.get(slug):
                 parts.append(f"{len(too_old[slug])} older than {_age_label(max_age_seconds)}")
-            out.append(f"- #{slug}: {'; '.join(parts)}. {cmd} prints them.")
+            more = " (more than one page: run it again with --since at the last one shown)" if window + 5 > SERVER_MAX_LIMIT else ""
+            out.append(f"- #{slug}: {'; '.join(parts)}. {cmd} prints them, starting at the first left out{more}.")
         if len(out) > MAX_NOTE_LINES:
             total = sum(len(v) for v in dropped.values())
             mine = sum(1 for v in dropped.values() for d in v if d["mine"])
@@ -171,42 +216,84 @@ def render(
                 f"({mine} addressed to you), {old} too old."]
         return out
 
+    preamble = f"<synapse-digest>\n# {title}\n\n_`check` below means: `{CHECK_COMMAND}`_\n\n"
+    closing = "\n</synapse-digest>"
+    live = lambda: (e for e in entries if not e.get("gone"))  # noqa: E731
+
     def text() -> str:
         blocks = []
+        by_slug: dict[str, list] = {}
+        for e in live():
+            by_slug.setdefault(e["slug"], []).append(e)
         for slug in order:
-            rows = [e for e in entries if e["slug"] == slug]
+            rows = by_slug.get(slug)
             if rows:
-                blocks.append("\n".join([header(slug, len(rows))] + [line(e) for e in rows]))
+                blocks.append("\n".join([header(slug, len(rows))] + [e["line"] for e in rows]))
         n = notes()
         if not blocks and not n:
             return ""
         body = "\n\n".join(blocks)
         if n:
             body = (body + "\n\n" if body else "") + "_Not shown here:_\n" + "\n".join(n)
-        return (f"<synapse-digest>\n# {title}\n\n"
-                f"_`check` below means: `{CHECK_COMMAND}`_\n\n{body}\n</synapse-digest>")
+        return preamble + body + closing
+
+    # Incremental fit: each entry's rendered line and its length are kept, so a drop costs
+    # O(1) plus the notes (O(channels) with bisect); lines are rebuilt only when the caps
+    # change, twice at most.
+    body_units = 0
+
+    def relines():
+        nonlocal body_units
+        body_units = 0
+        for e in live():
+            e["line"] = line(e)
+            e["units"] = units(e["line"]) + 1
+            body_units += e["units"]
+    relines()
+    rows_per = {slug: 0 for slug in order}
+    for e in entries:
+        rows_per[e["slug"]] += 1
+    head_units = {slug: units(header(slug, rows_per[slug])) + 2 for slug in order}
+    fixed_units = units(preamble) + units(closing)
+
+    def estimate() -> int:
+        n = notes()
+        note_units = (units("_Not shown here:_\n" + "\n".join(n)) + 2) if n else 0
+        return fixed_units + body_units + sum(head_units[s] for s in order if rows_per[s]) + note_units
+
+    pools = {True: sorted((e for e in entries if e["mine"]), key=lambda e: key_of[id(e["m"])], reverse=True),
+             False: sorted((e for e in entries if not e["mine"]), key=lambda e: key_of[id(e["m"])], reverse=True)}
 
     def drop_oldest(mine: bool) -> bool:
-        pool = [e for e in entries if e["mine"] == mine]
+        nonlocal body_units
+        pool = pools[mine]
+        while pool and pool[-1].get("gone"):
+            pool.pop()
         if not pool:
             return False
-        oldest = min(pool, key=lambda e: (_parse(e["m"].created_at) or now, str(e["m"].created_at)))
-        entries.remove(oldest)
+        oldest = pool.pop()
+        oldest["gone"] = True
+        body_units -= oldest["units"]
+        rows_per[oldest["slug"]] -= 1
         dropped.setdefault(oldest["slug"], []).append(oldest)
+        drop_first.setdefault(oldest["slug"], oldest)  # oldest first, so the first drop is the earliest
         return True
 
-    out = text()
     stage = 0
-    while units(out) > max_chars:
+    while estimate() > max_chars:
         if drop_oldest(mine=False):
-            pass
-        elif stage < 2:
+            continue
+        if stage < 2:
             cap = (FOR_ME_SHORT_BODY_CHARS, FOR_ME_STUB_CHARS)[stage]  # shorter, then a stub
-            for e in entries:
+            for e in live():
                 e["cap"] = min(e["cap"], cap)
+            relines()
             stage += 1
         elif not drop_oldest(mine=True):
             break
+    out = text()
+    # The estimate is a bound on the parts; settle any remainder against the real text.
+    while units(out) > max_chars and (drop_oldest(mine=False) or drop_oldest(mine=True)):
         out = text()
     if units(out) > max_chars:
         # Notes, slugs or handles alone overflow: a bounded summary instead.
@@ -229,6 +316,8 @@ def render_or_fallback(title: str, channels: Iterable[tuple[str, list]], handle:
         if not n:
             return None
         flag = " --mentions" if kw.get("mentions_only") else ""
-        slugs = ", ".join(f"#{slug}" for slug, msgs in channels if msgs)
+        named = [f"#{slug}" for slug, msgs in channels if msgs]
+        slugs = ", ".join(named[:MAX_FALLBACK_CHANNELS]) + (
+            f" and {len(named) - MAX_FALLBACK_CHANNELS} more" if len(named) > MAX_FALLBACK_CHANNELS else "")
         return (f"<synapse-digest>\n# {title}\n\n{n} new message(s) on {slugs} could not be rendered; "
                 f"`{CHECK_COMMAND} --channel <slug>{flag}` prints them.\n</synapse-digest>")

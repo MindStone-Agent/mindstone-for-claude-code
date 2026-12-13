@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import re
 import sys
 import types
 from contextlib import redirect_stdout
@@ -134,3 +135,14 @@ def test_session_start_gives_a_group_mention_the_long_cap(wired):
     HISTORY["msgs"] = [group]
     start = wired("synapse_session_start", session_id="s3")
     assert "g" * 1500 in start, "a server-said mention was treated as chatter"
+
+
+def test_only_a_mentions_only_fetch_adds_mentions_to_the_recovery_command(wired):
+    """Per-turn with digest_mentions_only off fetched all traffic, so its command must not
+    filter to mentions; session start fetched mentions only, so its command must."""
+    turn = wired("synapse_user_prompt_submit")
+    start = wired("synapse_session_start", session_id="s4")
+    turn_cmds = re.findall(r"`check --channel ch[^`]*--limit \d+`", turn.split("_Not shown here:_", 1)[1])
+    start_cmds = re.findall(r"`check --channel ch[^`]*--limit \d+`", start.split("_Not shown here:_", 1)[1])
+    assert turn_cmds and all("--mentions" not in c for c in turn_cmds)
+    assert start_cmds and all("--mentions" in c for c in start_cmds)

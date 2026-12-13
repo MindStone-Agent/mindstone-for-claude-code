@@ -19,9 +19,11 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   traffic goes first, then messages for the agent are cut shorter, then to a one-line stub, and only
   then dropped. The cursor has already moved past what is left out, so every omission is counted per
   channel (how many were addressed to the agent, how many were too old) with a `check --since`
-  command that prints exactly those messages again; `synapse check` gains `--mentions` and `--since`
-  for it. Session start also leaves out mentions older than 24 hours. A rendering error prints a short
-  notice with the count instead of nothing, and a message body can no longer close or open a digest.
+  command that prints them again, starting at the first one left out (a server cursor built from that
+  message's time and id, so messages sharing a timestamp are not missed); `synapse check` gains
+  `--mentions` and `--since` for it. Session start also leaves out mentions older than 24 hours. A
+  rendering error prints a short notice with the count instead of nothing, and a message body can no
+  longer close or open a digest or start a line that reads as another message or channel header.
 - **Recall: no lookup for the harness's own notices** (#165): per-turn recall ran on every prompt,
   including a background task's completion notice and a bare `/loop /synapse-watch` re-entry, and
   what it found for them was old notices of the same kind. On Hearth's store (2026-11-16 to 12-13),
