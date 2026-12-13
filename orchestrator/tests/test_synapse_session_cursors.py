@@ -294,6 +294,9 @@ def main() -> int:
         spec2 = importlib.util.spec_from_file_location("start_hook", ROOT / "orchestrator" / "hooks" / "synapse_session_start.py")
         start_hook = importlib.util.module_from_spec(spec2)
         spec2.loader.exec_module(start_hook)
+        # These checks are about cursors; their fixed 2026-01-01 stamps would fall outside the
+        # startup digest's age limit, which test_synapse_digest.py covers on its own.
+        start_hook.SESSION_START_MAX_AGE_SECONDS = None
         live = ["2026-01-01T00:00:01"]
 
         class LiveClient(FakeClient):

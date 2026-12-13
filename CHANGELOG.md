@@ -10,6 +10,14 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 ## [Unreleased]
 
 ### Fixed
+- **Synapse digests fit in the hook's context** (#166): Claude Code caps a hook's context at
+  10,000 characters and shows a 2 KB preview of anything longer. Hearth's session-start digest was
+  152 KB and a busy turn's 11.9 KB, so most of each never reached the agent. Both digests now render
+  through `hooks/synapse_digest.py`, which leaves out the agent's own posts, cuts each body (1,500
+  characters for a message addressed to the agent, 400 for other traffic), drops other traffic before
+  messages for the agent when the digest is still too long, and keeps it under 9,000 characters. Every
+  message left out is counted with the `synapse check` command that reads it. The session-start fetch
+  has no lower bound, so it also leaves out mentions older than 24 hours, and says how many.
 - **Checkpoint: a cut emoji no longer breaks embedding or locks the vector store** (#161): a
   transcript line cut inside an emoji's JSON escape decodes to an unpaired UTF-16 surrogate, which
   neither the embedder nor SQLite can encode. The embedder and the store's upsert now replace it with
