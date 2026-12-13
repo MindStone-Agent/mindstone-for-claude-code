@@ -22,6 +22,9 @@ Schema — one JSON object per line at orchestrator/transcripts/recall_usage.jso
   rank             0-based position in the FINAL ordering the caller produced
   authority_factor per-turn re-rank multiplier applied (auto only; null on manual/raw)
   injected         whether this chunk made it into the context that was surfaced
+
+A prompt the auto path skips as a harness event (#165) gets one line of its own, with
+no query text: {"ts", "path": "auto-skip", "kind": "notice" | "command"}.
 """
 
 from __future__ import annotations
@@ -71,4 +74,16 @@ def log(path_kind: str, query: str, records: list[dict]) -> None:
             f.write("\n".join(lines) + "\n")
     except Exception:
         # Fail-open: usage logging must never break a recall path.
+        return
+
+
+def log_skip(kind: str) -> None:
+    """One line per prompt the auto path skipped as a harness event, so wrong skips can
+    be counted later. Carries no query text. Never raises."""
+    try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        row = {"ts": datetime.now(tz=timezone.utc).isoformat(), "path": "auto-skip", "kind": kind}
+        with LOG_PATH.open("a") as f:
+            f.write(json.dumps(row) + "\n")
+    except Exception:
         return
