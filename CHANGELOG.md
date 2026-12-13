@@ -10,17 +10,17 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 ## [Unreleased]
 
 ### Fixed
-- **Session start context reaches the agent in pages under the hook cap** (#167): Claude Code caps
-  a hook's context at 10,000 characters and shows a short preview of anything longer. The single
-  SessionStart output was 94 KB on Hearth's box, so identity, user and the constitution arrived
-  only as that preview. The fragment now registers the hook six times (`--page 1/6` … `6/6`), and
-  each prints one page of at most 9,500 UTF-16 units. The first process to take a lock builds the
-  text and saves it to a private folder, and the others read that copy, so no page repeats or
-  drops a line when the hour turns between two processes. The handoff is capped at two pages (its
-  head and its end, with a pointer to the file for the rest), and the text is fitted to the real
-  pages, so admission decides what is deferred and the notices name it. `--check` now measures
-  the paged session (`--check --unpaged` keeps the old measurement). Re-run bootstrap to pick up
-  the new hook entries, and again after any rollback. See
+- **Session start context reaches the agent in pages under the hook cap** (#167): Claude Code caps a
+  hook's context at 10,000 characters and shows a short preview of anything longer. The single
+  SessionStart output was 94 KB on Hearth's box, so identity, user and the constitution arrived only
+  as that preview. The fragment now registers the hook six times (`--page 1/6` … `6/6`), and each
+  prints one page of at most 9,500 UTF-16 units plus a 48-unit label. The first process to take a
+  lock builds the text and saves it to a private folder, and the others read that copy, so no page
+  repeats or drops a line when the hour turns between two processes. The handoff is capped at two
+  pages (its head and PreCompact's whole recent tail, with a pointer to the file for the rest), and
+  the text is fitted to the real pages, so admission decides what is deferred and the notices name
+  it. `--check` now measures the paged session (`--check --unpaged` keeps the old measurement).
+  Re-run bootstrap to pick up the new hook entries, and again after any rollback. See
   docs/design/context-budget-and-memory-tiering.md §4.6.
 - **Synapse digests fit in the hook's context** (#166): Claude Code caps a hook's context at
   10,000 characters and shows a 2 KB preview of anything longer. Hearth's session-start digest was

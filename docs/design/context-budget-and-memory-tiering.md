@@ -233,9 +233,13 @@ less than a count of characters, so a page under 10,000 units is under the cap h
 counts. Each process:
 
 1. caps the handoff at two pages (`HANDOFF_MAX_UNITS`): it keeps the head, where the handoff
-   states what is live, and the last half page, where PreCompact appends the recent exchange, and
-   says between them how many characters are left in the file. Identity, the user and the
-   constitution follow the handoff, so a handoff of any size can't push them off the last page;
+   states what is live, and the end of the file: PreCompact's whole `## RECENT TAIL` section
+   (up to half the room), whose heading says those snippets are newer than the head, or the last
+   half page when there is no such section. Between them it says how many characters are left in
+   the file. Identity, the user and the constitution follow the handoff, so a handoff of any size
+   leaves them at least four pages. Identity and the user are never deferred: a store where they
+   alone need more than that loses the end of the text at the split, says so on the last page,
+   and fails `--check`;
 2. sets the budget to what six pages hold after the handoff and a margin, or to
    `MS4CC_CONTEXT_BUDGET_CHARS` when that is smaller;
 3. takes the shared text for this SessionStart, or builds it (`shared_page_text`). The first
@@ -243,7 +247,8 @@ counts. Each process:
    and the others read that copy, so every page splits one text even when the hour turns or a file
    changes between two processes. The copy is keyed by the session, the event (`source`), the page
    count and the handoff's mtime, which PreCompact rewrites before every compaction. A copy older
-   than 30 seconds is another event's and is rebuilt, and copies are removed after ten minutes. A
+   than 30 seconds is another event's and is rebuilt, and the next session's sweep removes copies
+   older than ten minutes. A
    folder that is not this user's private folder, a link where a file should be, a lock held for
    10 seconds, or any other failure of the share means the process builds the text itself (the
    lock timeout says so on stderr);
@@ -256,13 +261,16 @@ counts. Each process:
    its own page, wrapped as `<session-context part="k/n">`; a page past the end prints nothing.
 
 `session_start.py --check` measures what a live session gets: six pages after the largest handoff
-(compact framing, capped), fitted. It fails on a missing binding rule, a missing index, or text
-that needs more pages than the fragment registers, and reports every failure. `--check --unpaged`
-keeps the old single-block measurement.
+(compact framing, capped), fitted. It fails on a missing binding rule, a missing index, an index
+that can't hold every memory's name, or text that needs more pages than the fragment registers,
+and reports every failure. `--check --unpaged` keeps the old single-block measurement, and so do
+`runbooks/acceptance_harness.py` and `runbooks/invariant_audit.py`: they measure the unpaged budget
+(`MS4CC_CONTEXT_BUDGET_CHARS`, default 80,000), which holds more than a live paged session.
 
-Measured on Hearth's store (2026-12-13): six pages of 8,849 to 9,546 units, the constitution
-complete (44/44), narratives deferred to disk and recall, the index rationed to the last page; all
-six processes together took 0.10 seconds. Without `--page`, the hook prints one block as before.
+Measured on Hearth's store (2026-12-13, with the round-3 fit and cap, compact framing): six pages
+of 8,219 to 9,532 units, the constitution complete (44/44), PreCompact's recent tail and its
+heading present, narratives deferred to disk and recall, all 268 index entries listed (61 with
+their description, 207 by name); all six processes together took 0.10 seconds. Without `--page`, the hook prints one block as before.
 
 **Rolling back.** The six entries come from the fragment, not the hook. Rolling the hook back to a
 version without `--page` while the six entries stay in settings.json prints the whole block six

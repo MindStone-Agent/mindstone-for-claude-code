@@ -10,6 +10,7 @@ import fcntl
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -487,3 +488,32 @@ def test_paged_check_does_not_fail_on_headroom_alone(orch, monkeypatch):
     assert rc == 0, out
     rc, out = _check(monkeypatch, "--unpaged")
     assert rc == 1 and "required items alone exceed the budget" in out
+
+
+
+# ---------------------------------------------------------------- round 2
+
+def test_the_recent_tail_marker_is_pre_compacts():
+    """session_start keeps its own copy so a broken import can never empty a session;
+    this pins the copy to the writer's, so a rename can't turn the tail rule off silently."""
+    import pre_compact
+    assert ss.RECENT_TAIL_MARKER == pre_compact.RECENT_TAIL_MARKER
+
+
+def test_check_fails_when_the_index_cannot_hold_every_name(orch, monkeypatch):
+    real = ss.assemble_context
+
+    def assemble(active):
+        out = real(active)
+        ss.LAST_ASSEMBLY["index_unlisted"] = 5
+        return out
+    monkeypatch.setattr(ss, "assemble_context", assemble)
+    rc, out = _check(monkeypatch)
+    assert rc == 1 and "could not hold even the names of 5 memories" in out, out
+
+
+def test_check_prints_the_real_page_count(orch, monkeypatch):
+    ss.IDENTITY_FILE.write_text("# Identity\nI am the test agent.\n" + "\n".join([PARA] * 120))
+    rc, out = _check(monkeypatch)
+    m = re.search(r"pages +(\d+) of 6", out)
+    assert rc == 1 and m and int(m.group(1)) > 6, out

@@ -36,6 +36,10 @@ Usage:
     python3 invariant_audit.py                 # audit + budget projection
     python3 invariant_audit.py --missing       # just the names still needing one
     python3 invariant_audit.py --self-test     # prove the detectors fire
+
+The budget projection is at the unpaged budget (MS4CC_CONTEXT_BUDGET_CHARS, default
+80,000). A live session is paged (design doc §4.6) and holds less;
+`session_start.py --check` measures that.
 """
 
 from __future__ import annotations

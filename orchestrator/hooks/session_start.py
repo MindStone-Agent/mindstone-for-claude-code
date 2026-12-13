@@ -966,12 +966,20 @@ def cap_handoff(content: str, room: int) -> str:
     if units(content) <= room:
         return content
     tail_room = min(HANDOFF_TAIL_UNITS, room // 4)
+    # PreCompact writes its RECENT TAIL section last (at most 16 snippets of 400 characters).
+    # Keep it whole when it fits in half the room: its heading is what says those snippets
+    # are newer than the head and win where the two disagree.
+    at = content.rfind("\n" + RECENT_TAIL_MARKER)
+    if at >= 0:
+        tail_room = max(tail_room, min(units(content[at + 1:]), room // 2))
     head_room = max(0, room - tail_room - 400)  # the marker
     head = content[: _fit(content, head_room)]
-    if "\n" in head:
+    # Cut between lines, unless that would throw away more than half the head (one long
+    # pasted line): then cut inside the line, as split_pages does.
+    if "\n" in head and units(head[head.rindex("\n"):]) <= head_room // 2:
         head = head[: head.rindex("\n")]
     tail = content[len(content) - _fit(content[::-1], tail_room):]
-    if "\n" in tail[:-1]:
+    if "\n" in tail[:-1] and not tail.startswith(RECENT_TAIL_MARKER):
         tail = tail[tail.index("\n") + 1:]
     left_out = units(content) - units(head) - units(tail)
     return (f"{head}\n\n[MS4CC: about {left_out:,} characters of this handoff are not shown here. "
@@ -1086,7 +1094,7 @@ def check_mode() -> int:
         assemble_context(active)
     r = LAST_ASSEMBLY
     if paged:
-        print(f"pages           {min(len(all_pages), SESSION_PAGES)} of {SESSION_PAGES}, largest "
+        print(f"pages           {len(all_pages)} of {SESSION_PAGES}, largest "
               f"{max(units(p) for p in all_pages):,} UTF-16 units (cap 10,000); handoff {units(handoff):,}")
     print(f"budget          {r['budget']:,} chars")
     share = f"{r['emitted']/r['budget']*100:.1f}%" if r["budget"] else "budget fitted to 0"
@@ -1106,7 +1114,7 @@ def check_mode() -> int:
     # usually loses rules too, and the fix for each is different.
     failed = False
     if paged and len(all_pages) > SESSION_PAGES:
-        print(f"\nFAIL — the session context needs {len(all_pages)} pages and only {SESSION_PAGES} are "
+        print(f"\nFAIL: the session context needs {len(all_pages)} pages and only {SESSION_PAGES} are "
               "registered: the split would cut the end off.")
         failed = True
     if r["missing_invariants"]:
@@ -1116,6 +1124,10 @@ def check_mode() -> int:
         failed = True
     if not r["index_present"]:
         print("\nFAIL — the memory index did not load; the agent cannot see what exists.")
+        failed = True
+    elif r.get("index_unlisted"):
+        print(f"\nFAIL: the index could not hold even the names of {r['index_unlisted']} memories; "
+              "the agent cannot see that part of its store.")
         failed = True
     # Paged, the fit lowers the budget below the required items when it must, and what
     # counts is whether anything was lost: the page count, the rules and the index above.
@@ -1322,6 +1334,7 @@ PAGE_SHARE_KEEP_SECONDS = 600  # saved copies are reused within seconds; prune a
 SESSION_PAGES = 6          # the pages settings.fragment.json registers (--page k/6)
 HANDOFF_MAX_UNITS = 2 * PAGE_CHARS   # the handoff takes at most two of the pages
 HANDOFF_TAIL_UNITS = PAGE_CHARS // 2  # of which the end of the file (PreCompact's recent tail)
+RECENT_TAIL_MARKER = "## RECENT TAIL (since rich handoff)"  # = pre_compact.RECENT_TAIL_MARKER (a test pins it)
 PAGE_SHARE_DIR = Path(tempfile.gettempdir()) / f"ms4cc-session-pages-{os.getuid()}"
 
 
