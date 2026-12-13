@@ -17,12 +17,14 @@ whether to fail-soft (hook path) or surface to the user (CLI path).
 
 from __future__ import annotations
 
+import base64
 import json
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 
@@ -41,6 +43,24 @@ class SynapseError(Exception):
         self.status = status
         self.detail = detail
         self.body = body
+
+
+ZERO_MESSAGE_ID = "00000000-0000-0000-0000-000000000000"
+
+
+def cursor_before(created_at: str) -> str:
+    """A `since` cursor that starts AT this timestamp.
+
+    The server's cursor is base64url(f"{created_at_iso}|{message_id}") and `since`
+    returns (created_at > ts) or (created_at == ts and id > mid) (synapse
+    api/cursors.py, api/routes/messages.py). With the all-zero id, every message at
+    exactly this time is included, so a digest can point at a message by its timestamp.
+    """
+    ts = datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    raw = f"{ts.isoformat()}|{ZERO_MESSAGE_ID}"
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
 
 
 @dataclass(frozen=True)
