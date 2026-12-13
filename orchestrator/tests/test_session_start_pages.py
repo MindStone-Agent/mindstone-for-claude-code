@@ -6,9 +6,15 @@ agent only as a 2 KB preview."""
 
 from __future__ import annotations
 
+import fcntl
 import io
 import json
+import os
+import subprocess
 import sys
+import textwrap
+import threading
+import time
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
@@ -82,6 +88,7 @@ def orch(tmp_path, monkeypatch):
     monkeypatch.setattr(ss, "LOG_FILE", tmp_path / "LOG.md")
     monkeypatch.setattr(ss, "MEMORY_DIR", mem)
     monkeypatch.setattr(ss, "HANDOFF_PATH", tmp_path / "transcripts" / ".handoff.md")
+    monkeypatch.setattr(ss, "PAGE_SHARE_DIR", tmp_path / "share")
     kicks = []
     monkeypatch.setattr(ss, "kick_deferred_embed", lambda: kicks.append(1))
 
@@ -179,3 +186,144 @@ def test_ranking_sees_a_clock_frozen_to_the_hour_in_paged_mode(orch, monkeypatch
     (ss.MEMORY_DIR / "project_note.md").write_text("---\nname: note\ndescription: a ranked note\ntype: project\n---\nbody\n")
     run(["--page", "1/6"])
     assert seen and all(t.minute == 0 and t.second == 0 and t.microsecond == 0 for t in seen)
+
+
+
+# ---------------------------------------------------------------- UTF-16 units
+
+def test_pages_are_measured_in_utf16_units():
+    """Claude Code counts the cap in UTF-16 units: an emoji counts twice."""
+    text = "\n".join("\U0001F600" * (i % 60) + f" {i}" for i in range(900))
+    pages = ss.paginate(text, 40, size=2000)
+    assert all(ss.units(p) <= 2000 for p in pages)
+    assert "\n".join(pages) == text
+
+
+def test_a_long_line_of_emoji_is_split_under_the_cap():
+    text = "a\n" + "\U0001F600" * 3000 + "\nb"
+    pages = ss.paginate(text, 10, size=2000)
+    assert all(ss.units(p) <= 2000 for p in pages)
+    assert "".join(pages).replace("\n", "") == text.replace("\n", "")
+
+
+def test_the_left_out_notice_fits_in_utf16_units():
+    text = "\n".join("\U0001F600" * 70 for _ in range(400))
+    pages = ss.paginate(text, 2, size=2000)
+    assert len(pages) == 2 and "did not fit in 2 parts" in pages[-1]
+    assert all(ss.units(p) <= 2000 for p in pages)
+
+
+# ---------------------------------------------------------------- one text for every page
+
+def _rule_lines(pages):
+    bodies = [p.split("\n", 1)[1].rsplit("\n", 1)[0] for p in pages if p]
+    return [l for b in bodies for l in b.split("\n") if l.startswith("- **`feedback_rule_")]
+
+
+def test_every_page_comes_from_one_text_when_the_store_changes_between_pages(orch):
+    """The page processes don't start at the same instant: the hour can turn, or a file
+    can change, between them. Pages 2-6 must still split page 1's text."""
+    run, _ = orch
+    first = run(["--page", "1/6"])
+    (ss.MEMORY_DIR / "feedback_rule_zz_new.md").write_text(
+        "---\nname: new\ndescription: new\ntype: feedback\ncritical: true\n"
+        "invariant: Rule NEW arrived between two page processes " + "q" * 400 + "\n---\nbody\n")
+    rest = [run(["--page", f"{k}/6"]) for k in range(2, 7)]
+    pages = [first, *rest]
+    assert not any("Rule NEW" in p for p in pages), "a later page was built from a different text"
+    lines = _rule_lines(pages)
+    assert len(lines) == len(set(lines)) == 60
+
+
+def test_a_new_handoff_or_an_old_copy_is_a_new_text(orch):
+    run, _ = orch
+    _pages(run)
+    handoff = ss.HANDOFF_PATH
+    handoff.write_text("# Handoff\nRIGHT NOW: the second compaction's handoff\n")
+    os.utime(handoff, ns=(time.time_ns(), time.time_ns() + 1_000_000))
+    assert "the second compaction's handoff" in _pages(run)[0], "a new handoff reused the old text"
+    (ss.MEMORY_DIR / "feedback_rule_zz_later.md").write_text(
+        "---\nname: later\ndescription: later\ntype: feedback\ncritical: true\ninvariant: Rule LATER is here\n---\nb\n")
+    for f in ss.PAGE_SHARE_DIR.glob("*.txt"):
+        old = time.time() - ss.PAGE_SHARE_SECONDS - 5
+        os.utime(f, (old, old))
+    assert "Rule LATER is here" in "\n".join(_pages(run)), "a copy older than the share window was reused"
+
+
+def test_the_page_count_is_part_of_the_key(orch):
+    run, _ = orch
+    _pages(run, n=6)
+    joined = "\n".join(_pages(run, n=3))
+    assert "did not fit in" not in joined, "three pages reused the text sized for six"
+
+
+def test_without_a_session_id_nothing_is_shared(tmp_path, monkeypatch):
+    monkeypatch.setattr(ss, "PAGE_SHARE_DIR", tmp_path / "share")
+    calls = []
+    assert ss.shared_page_text("", "startup", 6, lambda: calls.append(1) or "t") == "t"
+    assert ss.shared_page_text("", "startup", 6, lambda: calls.append(1) or "t") == "t"
+    assert len(calls) == 2 and not (tmp_path / "share").exists()
+
+
+def test_the_saved_text_is_private(tmp_path, monkeypatch):
+    monkeypatch.setattr(ss, "PAGE_SHARE_DIR", tmp_path / "share")
+    monkeypatch.setattr(ss, "HANDOFF_PATH", tmp_path / "none.md")
+    ss.shared_page_text("s1", "startup", 6, lambda: "secret text")
+    saved = list((tmp_path / "share").glob("*.txt"))
+    assert len(saved) == 1 and saved[0].read_text() == "secret text"
+    assert (saved[0].stat().st_mode & 0o777) == 0o600
+    assert ((tmp_path / "share").stat().st_mode & 0o777) == 0o700
+
+
+def test_a_held_lock_falls_back_to_building_here(tmp_path, monkeypatch):
+    monkeypatch.setattr(ss, "PAGE_SHARE_DIR", tmp_path / "share")
+    monkeypatch.setattr(ss, "HANDOFF_PATH", tmp_path / "none.md")
+    monkeypatch.setattr(ss, "PAGE_SHARE_LOCK_SECONDS", 0.2)
+    ss.shared_page_text("s1", "startup", 6, lambda: "first")
+    lock = next((tmp_path / "share").glob("*.lock"))
+    result = []
+    with open(lock, "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        t = threading.Thread(target=lambda: result.append(ss.shared_page_text("s1", "startup", 6, lambda: "built here")), daemon=True)
+        t.start()
+        t.join(5)
+    assert result == ["built here"], "a held lock must not hang the page"
+
+
+_CHILD = textwrap.dedent("""
+    import os, sys, time
+    from pathlib import Path
+    sys.path.insert(0, sys.argv[1])
+    import session_start as ss
+    ss.PAGE_SHARE_DIR = Path(sys.argv[2])
+    ss.HANDOFF_PATH = Path(sys.argv[3])
+    def build():
+        time.sleep(0.05)
+        return f"text built by {os.getpid()}"
+    print(ss.shared_page_text("concurrent", "startup", 6, build))
+""")
+
+
+def test_six_processes_started_together_get_one_text(tmp_path):
+    procs = [subprocess.Popen([sys.executable, "-c", _CHILD, str(HOOKS), str(tmp_path / "share"), str(tmp_path / "none.md")],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(6)]
+    outs = [p.communicate(timeout=30)[0].strip() for p in procs]
+    assert all(o.startswith("text built by ") for o in outs), outs
+    assert len(set(outs)) == 1, outs
+
+
+@pytest.mark.parametrize("make", ["group_readable", "symlink"])
+def test_a_share_folder_others_can_reach_is_not_used(tmp_path, monkeypatch, make):
+    """On a shared /tmp another user could make the folder first: then nothing is read
+    from it or written to it, and the page builds its own text."""
+    share = tmp_path / "share"
+    if make == "group_readable":
+        share.mkdir(mode=0o755)
+        share.chmod(0o755)
+    else:
+        (tmp_path / "elsewhere").mkdir(mode=0o700)
+        share.symlink_to(tmp_path / "elsewhere")
+    monkeypatch.setattr(ss, "PAGE_SHARE_DIR", share)
+    monkeypatch.setattr(ss, "HANDOFF_PATH", tmp_path / "none.md")
+    assert ss.shared_page_text("s1", "startup", 6, lambda: "built here") == "built here"
+    assert not list(share.iterdir())

@@ -13,9 +13,11 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 - **Session start context reaches the agent in pages under the hook cap** (#167): Claude Code caps
   a hook's context at 10,000 characters and shows a 2 KB preview of anything longer. The single
   SessionStart output was 94 KB on Hearth's box, so identity, user and the constitution arrived
-  only as that preview. The fragment now registers the hook six times (`--page 1/6` … `6/6`); each
-  process builds the same text and prints one page of at most 9,500 characters, with admission
-  sized to what the pages hold. Re-run bootstrap to pick up the new hook entries. See
+  only as that preview. The fragment now registers the hook six times (`--page 1/6` … `6/6`). The
+  first process to take a lock builds the text and saves it to a private folder, the others read
+  that copy, and each prints one page of at most 9,500 UTF-16 units (the unit Claude Code counts),
+  with admission sized to what the pages hold; so no page repeats or drops a line when the hour
+  turns between two processes. Re-run bootstrap to pick up the new hook entries. See
   docs/design/context-budget-and-memory-tiering.md §4.6.
 - **Synapse digests fit in the hook's context** (#166): Claude Code caps a hook's context at
   10,000 characters and shows a 2 KB preview of anything longer. Hearth's session-start digest was

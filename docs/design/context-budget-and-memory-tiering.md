@@ -226,19 +226,28 @@ a file and the model sees a 2 KB preview. On Hearth's box the single SessionStar
 80,000-character budget above assumed the whole block was injected.
 
 The settings fragment now registers `session_start.py` six times, as `--page 1/6` through
-`--page 6/6`. Each process:
+`--page 6/6`. Claude Code starts the six processes together. Each one:
 
-1. builds the same text: the handoff, then the `<orchestrator-context>` block, with ranking's
-   clock frozen to the hour so the separate processes agree;
+1. takes the shared text for this SessionStart, or builds it (`shared_page_text`). The first
+   process to take a lock builds the text: the handoff, then the `<orchestrator-context>`
+   block, with ranking's clock frozen to the hour. It saves the text to a private folder in the
+   temp directory, and the other processes read that copy. So every page splits one text, even
+   when the hour turns or a file changes between two processes. The copy is keyed by the
+   session, the event (`source`), the page count and the handoff's mtime, which PreCompact
+   rewrites before every compaction. A copy older than 30 seconds is another event's and is
+   rebuilt. A folder that is not this user's private folder, a lock held for 10 seconds, or any
+   other failure of the share means the process builds the text itself;
 2. admits items against what the pages hold (`6 × PAGE_CHARS`, minus the handoff and a margin),
    so narrative bodies and the tail of the index are deferred by the rules above rather than cut
    off by the page split;
-3. splits the text between lines into pages of at most `PAGE_CHARS` (9,500) and prints only its
-   own page, wrapped as `<session-context part="k/n">`; a page past the end prints nothing.
+3. splits the text between lines into pages of at most `PAGE_CHARS` (9,500) UTF-16 units, the
+   unit Claude Code counts the cap in, and prints only its own page, wrapped as
+   `<session-context part="k/n">`; a page past the end prints nothing.
 
-Measured on Hearth's store: six pages of 9,167 to 9,546 characters, the constitution complete
-(44/44), narratives deferred to disk and recall, the index rationed to the last page. Without
-`--page`, the hook prints one block as before.
+Measured on Hearth's store (2026-12-13): six pages of 8,849 to 9,546 UTF-16 units, the
+constitution complete (44/44), narratives deferred to disk and recall, the index rationed to the
+last page; all six processes together took 0.10 seconds. Without `--page`, the hook prints one
+block as before.
 
 ## 5. Sequencing — retrieval reliability comes first
 
