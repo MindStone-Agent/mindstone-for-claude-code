@@ -19,9 +19,10 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   repeats or drops a line when the hour turns between two processes. The handoff is capped at two
   pages (its head and PreCompact's whole recent tail, with a pointer to the file for the rest), and
   the text is fitted to the real pages, so admission decides what is deferred and the notices name
-  it. `--check` now measures the paged session (`--check --unpaged` keeps the old measurement).
-  Re-run bootstrap to pick up the new hook entries, and again after any rollback. See
-  docs/design/context-budget-and-memory-tiering.md §4.6.
+  it. `--check` now measures the paged session (`--check --unpaged` keeps the old measurement) and
+  also fails when the index cannot hold every memory's name. Re-run bootstrap to pick up the new
+  hook entries, and again after any rollback. See docs/design/context-budget-and-memory-tiering.md
+  §4.6.
 - **Synapse digests fit in the hook's context** (#166): Claude Code caps a hook's context at
   10,000 characters and shows a 2 KB preview of anything longer. Hearth's session-start digest was
   152 KB, and a turn's digest 11.9 KB on a busy turn (14.5 KB on a new session's first turn), so most
