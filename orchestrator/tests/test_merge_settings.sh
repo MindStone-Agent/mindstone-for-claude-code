@@ -232,8 +232,13 @@ if merge_real_off "$TMP/r1.json" > "$TMP/r3.json" 2> "$TMP/er3" && merge_real_of
   assert "real fragment, Fleet turned off: the user's statusLine comes back exactly" \
     "$(jq -cS '.statusLine' "$TMP/r3.json")" "$(jq -cS '.statusLine' "$TMP/sl_user.json")"
   assert "real fragment, Fleet off from the start: no statusLine" "$(jq 'has("statusLine")' "$TMP/r4.json")" "false"
-  assert "real fragment, Fleet off: hooks still merged" \
-    "$(count_cmd "$TMP/r4.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py")" "1"
+  # SessionStart is registered once per page (--page k/6), each under the hook context cap.
+  for k in 1 2 3 4 5 6; do
+    assert "real fragment, Fleet off: SessionStart page $k/6 merged once" \
+      "$(count_cmd "$TMP/r4.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py --page $k/6")" "1"
+  done
+  assert "real fragment: no unpaged SessionStart entry left" \
+    "$(count_cmd "$TMP/r4.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py")" "0"
 else bad "real fragment Fleet-off merge failed: $(cat "$TMP/er3")"; fi
 assert "no fleet argument at all means off (an older bootstrap never installs it)" \
   "$(jq --arg orch "$ORCH" --slurpfile frag "$TMP/real_frag.json" -f "$FILTER" "$TMP/empty.json" | jq 'has("statusLine")')" "false"

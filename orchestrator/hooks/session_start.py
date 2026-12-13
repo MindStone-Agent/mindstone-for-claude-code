@@ -18,11 +18,16 @@ own location (orchestrator/hooks/session_start.py), so it keeps
 working whether invoked from any CWD.
 """
 
+import fcntl
+import hashlib
 import json
 import math
 import os
 import re
+import stat
 import subprocess
+import tempfile
+import time
 import traceback
 import sys
 from datetime import datetime, timezone
@@ -94,8 +99,16 @@ TIER_LOG = 70        # continuity tail
 LAST_ASSEMBLY: dict = {}
 
 
+# Paged output (see PAGE_CHARS). When set, the budget is what the pages can hold after the
+# handoff, and the clock assembly sees is frozen so every page's process builds the same text.
+PAGE_BUDGET: int | None = None
+NOW_OVERRIDE: datetime | None = None
+
+
 def context_budget_chars() -> int:
-    """Effective budget: env override wins, else the measured default."""
+    """Effective budget: the page capacity in paged mode, else env override, else the default."""
+    if PAGE_BUDGET is not None:
+        return PAGE_BUDGET
     raw = os.environ.get("MS4CC_CONTEXT_BUDGET_CHARS")
     if raw:
         try:
@@ -456,7 +469,7 @@ def assemble_context(active_projects: set) -> str:
     and cannot even read the error explaining why. See §4.3 of
     docs/design/context-budget-and-memory-tiering.md.
     """
-    now = datetime.now(tz=timezone.utc)
+    now = NOW_OVERRIDE or datetime.now(tz=timezone.utc)
     items: list[dict] = []
     # Resolved once, up front: the index tier needs it to size its allocation
     # BEFORE admission runs, not just at the admission step.
@@ -904,7 +917,7 @@ def read_hook_input() -> dict:
         return {}
 
 
-def handoff_block(source: str) -> str:
+def handoff_block(source: str, max_units: int | None = None) -> str:
     """Surface the handoff the previous session left in .handoff.md so continuity
     survives ANY context boundary — a compaction, a fresh relaunch (startup), or a
     --resume. Framing adapts to the source: a compaction produces a lossy summary,
@@ -936,16 +949,41 @@ def handoff_block(source: str) -> str:
                 "read it FIRST and resume from it. If you're starting something unrelated, just register",
                 f"where things stood and proceed — don't force it. Full file: `{HANDOFF_PATH}`.",
             ]
-        return "\n".join([
-            '<session-handoff priority="CRITICAL">',
-            *intro,
-            "",
-            content,
-            "</session-handoff>",
-        ])
+        frame = ['<session-handoff priority="CRITICAL">', *intro, "", "", "</session-handoff>"]
+        if max_units is not None:
+            content = cap_handoff(content, max(0, max_units - units("\n".join(frame))))
+        return "\n".join([*frame[:-2], content, frame[-1]])
     except Exception as e:
         print(f"[session_start] handoff read failed ({e})", file=sys.stderr)
         return ""
+
+
+def cap_handoff(content: str, room: int) -> str:
+    """The handoff within `room` UTF-16 units: in paged mode identity, the user and the
+    constitution follow it, and a handoff of any size must not push them off the last page.
+    Keeps the head (where the handoff states what is live) and the tail (the recent exchange
+    PreCompact appends), cut between lines, and says how much is between them and where."""
+    if units(content) <= room:
+        return content
+    tail_room = min(HANDOFF_TAIL_UNITS, room // 4)
+    # PreCompact writes its RECENT TAIL section last (at most 16 snippets of 400 characters).
+    # Keep it whole when it fits in half the room: its heading is what says those snippets
+    # are newer than the head and win where the two disagree.
+    at = content.rfind("\n" + RECENT_TAIL_MARKER)
+    if at >= 0:
+        tail_room = max(tail_room, min(units(content[at + 1:]), room // 2))
+    head_room = max(0, room - tail_room - 400)  # the marker
+    head = content[: _fit(content, head_room)]
+    # Cut between lines, unless that would throw away more than half the head (one long
+    # pasted line): then cut inside the line, as split_pages does.
+    if "\n" in head and units(head[head.rindex("\n"):]) <= head_room // 2:
+        head = head[: head.rindex("\n")]
+    tail = content[len(content) - _fit(content[::-1], tail_room):]
+    if "\n" in tail[:-1] and not tail.startswith(RECENT_TAIL_MARKER):
+        tail = tail[tail.index("\n") + 1:]
+    left_out = units(content) - units(head) - units(tail)
+    return (f"{head}\n\n[MS4CC: about {left_out:,} characters of this handoff are not shown here. "
+            f"They are in `{HANDOFF_PATH}`; read them there before acting on it.]\n\n{tail}")
 
 
 def kick_deferred_embed() -> None:
@@ -1038,11 +1076,29 @@ def check_mode() -> int:
         print("[check] no IDENTITY.md — first-run install, nothing to verify.")
         return 0
 
-    assemble_context(infer_active_projects(os.getcwd()))
+    # Measure what a live session gets: the pages the fragment registers, after the largest
+    # handoff a session carries (compact framing, capped as in paged mode), fitted to the
+    # pages. `--check --unpaged` keeps the old single-block measurement.
+    paged = "--unpaged" not in sys.argv
+    active = infer_active_projects(os.getcwd())
+    if paged:
+        handoff = handoff_block("compact", HANDOFF_MAX_UNITS)
+        set_page_budget(SESSION_PAGES, handoff)
+
+        def build() -> str:
+            wrapped = f"<orchestrator-context>\n{assemble_context(active)}\n</orchestrator-context>"
+            return handoff + "\n\n" + wrapped if handoff else wrapped
+        text = fit_to_pages(build, SESSION_PAGES)
+        all_pages = split_pages(text)
+    else:
+        assemble_context(active)
     r = LAST_ASSEMBLY
+    if paged:
+        print(f"pages           {len(all_pages)} of {SESSION_PAGES}, largest "
+              f"{max(units(p) for p in all_pages):,} UTF-16 units (cap 10,000); handoff {units(handoff):,}")
     print(f"budget          {r['budget']:,} chars")
-    print(f"emitted         {r['emitted']:,} ({r['emitted']/r['budget']*100:.1f}%)  "
-          f"<- what actually reaches context")
+    share = f"{r['emitted']/r['budget']*100:.1f}%" if r["budget"] else "budget fitted to 0"
+    print(f"emitted         {r['emitted']:,} ({share})  <- what actually reaches context")
     print(f"  of which      {r['used']:,} admitted items + {r['notice_chars']:,} in-band notice")
     print(f"items           {r['items_admitted']}/{r['items_total']} admitted")
     print(f"CONSTITUTION    {r['invariants_admitted']}/{r['invariants_total']} binding rules  "
@@ -1054,16 +1110,31 @@ def check_mode() -> int:
     # Gate on the constitution, NOT on narrative coverage. Failing because a body
     # was deferred would fire on every healthy run at store scale and train
     # everyone to ignore it -- the alarm that cries wolf is worse than no alarm.
+    # Every failure is reported, not only the first: a store that overflows the pages
+    # usually loses rules too, and the fix for each is different.
+    failed = False
+    if paged and len(all_pages) > SESSION_PAGES:
+        print(f"\nFAIL: the session context needs {len(all_pages)} pages and only {SESSION_PAGES} are "
+              "registered: the split would cut the end off.")
+        failed = True
     if r["missing_invariants"]:
         print(f"\nFAIL — {len(r['missing_invariants'])} binding rule(s) did not reach context:")
         for name in r["missing_invariants"]:
             print(f"  - {name}")
-        return 1
+        failed = True
     if not r["index_present"]:
         print("\nFAIL — the memory index did not load; the agent cannot see what exists.")
-        return 1
-    if r["over_budget"]:
+        failed = True
+    elif r.get("index_unlisted"):
+        print(f"\nFAIL: the index could not hold even the names of {r['index_unlisted']} memories; "
+              "the agent cannot see that part of its store.")
+        failed = True
+    # Paged, the fit lowers the budget below the required items when it must, and what
+    # counts is whether anything was lost: the page count, the rules and the index above.
+    if r["over_budget"] and not paged:
         print("\nFAIL — required items alone exceed the budget. Nothing dropped, no headroom.")
+        failed = True
+    if failed:
         return 1
 
     deferred = len(r["omitted"])
@@ -1242,6 +1313,200 @@ def _self_test() -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Paged output
+# ---------------------------------------------------------------------------
+# Claude Code caps a hook's additionalContext at 10,000 characters; anything longer is
+# saved to a file and the model sees a 2 KB preview. Identity, user, the constitution and
+# the handoff together run past 30,000, so one SessionStart hook cannot carry them: on
+# Hearth's box the single output was 94 KB and only its preview reached the agent
+# (2026-12-13). The settings fragment therefore registers this hook several times with
+# `--page k/n`. The processes start together; the first to take a lock builds the text
+# and saves it, the others read that copy (shared_page_text), and each prints only page k
+# of it; a page past the end prints nothing. Without the share, a process that starts
+# after the hour turns would rank with a different clock and the pages could repeat or
+# drop lines. Pages are measured in UTF-16 code units, as Claude Code counts the cap.
+PAGE_CHARS = 9500          # leaves room for the part header under the 10,000 cap
+PAGE_SLACK = 1500          # headings, separators and notices the budget doesn't count
+PAGE_SHARE_SECONDS = 30    # the pages of one SessionStart start within a second
+PAGE_SHARE_LOCK_SECONDS = 10
+PAGE_SHARE_KEEP_SECONDS = 600  # saved copies are reused within seconds; prune after ten minutes
+SESSION_PAGES = 6          # the pages settings.fragment.json registers (--page k/6)
+HANDOFF_MAX_UNITS = 2 * PAGE_CHARS   # the handoff takes at most two of the pages
+HANDOFF_TAIL_UNITS = PAGE_CHARS // 2  # of which the end of the file (PreCompact's recent tail)
+RECENT_TAIL_MARKER = "## RECENT TAIL (since rich handoff)"  # = pre_compact.RECENT_TAIL_MARKER (a test pins it)
+PAGE_SHARE_DIR = Path(tempfile.gettempdir()) / f"ms4cc-session-pages-{os.getuid()}"
+
+
+def units(text: str) -> int:
+    """Length in UTF-16 code units: a character outside the BMP counts twice."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _fit(text: str, size: int) -> int:
+    """The longest prefix of text, in characters, that is at most `size` UTF-16 units."""
+    used = 0
+    for i, ch in enumerate(text):
+        used += 2 if ord(ch) > 0xFFFF else 1
+        if used > size:
+            return i
+    return len(text)
+
+
+def shared_page_text(session_id: str, source: str, n: int, build) -> str:
+    """The text every page of one SessionStart splits. The key is the session, the event,
+    the page count and the handoff's mtime (PreCompact rewrites it before every
+    compaction); a saved copy older than PAGE_SHARE_SECONDS belongs to an earlier event
+    and is rebuilt. Any failure of the share falls back to building here."""
+    if not session_id:
+        return build()
+    text = None
+    try:
+        handoff_mtime = HANDOFF_PATH.stat().st_mtime_ns if HANDOFF_PATH.exists() else 0
+        key = hashlib.sha256(f"{ORCHESTRATOR_DIR}|{session_id}|{source}|{n}|{handoff_mtime}".encode()).hexdigest()[:32]
+        PAGE_SHARE_DIR.mkdir(mode=0o700, exist_ok=True)
+        # The temp folder can be shared between users (Linux /tmp): use the folder only
+        # when it is a real folder of this user that no one else can read or write.
+        st = os.lstat(PAGE_SHARE_DIR)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise OSError(f"{PAGE_SHARE_DIR} is not a private folder of this user")
+        saved = PAGE_SHARE_DIR / f"{key}.txt"
+        # O_NOFOLLOW on every open as well as the folder check: a link is never followed.
+        lock_fd = os.open(PAGE_SHARE_DIR / f"{key}.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(lock_fd, "w") as lock:
+            deadline = time.monotonic() + PAGE_SHARE_LOCK_SECONDS
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > deadline:
+                        print(f"[session_start] page share: no lock after {PAGE_SHARE_LOCK_SECONDS}s; "
+                              "this page builds its own text, which may differ from the others'", file=sys.stderr)
+                        return build()
+                    time.sleep(0.01)
+            os.utime(lock.fileno())  # a lock in use is never old enough to prune
+            try:
+                fd = os.open(saved, os.O_RDONLY | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                fd = None
+            if fd is not None:
+                with os.fdopen(fd, "r", encoding="utf-8") as f:
+                    if time.time() - os.fstat(f.fileno()).st_mtime < PAGE_SHARE_SECONDS:
+                        return f.read()
+            text = build()
+            tmp = saved.with_name(f"{key}.{os.getpid()}.tmp")
+            try:
+                os.unlink(tmp)  # a crashed process's leftover with this pid
+            except FileNotFoundError:
+                pass
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(tmp, saved)
+        for old in PAGE_SHARE_DIR.iterdir():  # a copy is only reused for seconds; keep minutes
+            try:
+                if time.time() - old.lstat().st_mtime > PAGE_SHARE_KEEP_SECONDS:
+                    old.unlink()
+            except OSError:
+                pass
+        return text
+    except OSError as e:
+        print(f"[session_start] page share unavailable ({e}); building this page's text here", file=sys.stderr)
+        return text if text is not None else build()
+
+
+def set_page_budget(n: int, handoff: str) -> None:
+    """Paged mode: the budget is what n pages hold after the handoff, or the configured
+    budget (MS4CC_CONTEXT_BUDGET_CHARS) when that is smaller; the clock is frozen to the hour."""
+    global PAGE_BUDGET, NOW_OVERRIDE
+    PAGE_BUDGET = None
+    PAGE_BUDGET = min(context_budget_chars(), max(0, n * PAGE_CHARS - units(handoff) - PAGE_SLACK))
+    NOW_OVERRIDE = datetime.now(tz=timezone.utc).replace(minute=0, second=0, microsecond=0)
+
+
+def fit_to_pages(build, n: int) -> str:
+    """Admission counts characters and can't see headings, notices or the room lost where a
+    page breaks between lines. So build, measure the real pages, and lower the budget by what
+    overflowed until the text fits n pages (at most 8 rebuilds of about 0.07 s): the existing
+    rules then decide what is deferred and the in-band notices name it, instead of the split
+    cutting the end off."""
+    global PAGE_BUDGET
+    text = build()
+    for _ in range(8):
+        over = split_pages(text)[n:]
+        if not over or not PAGE_BUDGET:
+            break
+        PAGE_BUDGET = max(0, PAGE_BUDGET - units("\n".join(over)) - PAGE_CHARS // 20)
+        text = build()
+    return text
+
+
+def parse_page_arg(argv: list[str]) -> tuple[int, int] | None:
+    """(k, n) from `--page k/n` or `--page=k/n`, or None when absent or malformed."""
+    for i, arg in enumerate(argv):
+        if arg == "--page" and i + 1 < len(argv):
+            value = argv[i + 1]
+        elif arg.startswith("--page="):
+            value = arg.split("=", 1)[1]
+        else:
+            continue
+        try:
+            k, n = (int(x) for x in value.split("/", 1))
+        except ValueError:
+            return None
+        return (k, n) if 1 <= k <= n else None
+    return None
+
+
+def paginate(text: str, n: int, size: int = PAGE_CHARS) -> list[str]:
+    """Split text into at most n pages of at most `size` UTF-16 units, breaking only between
+    lines (a single line longer than a page is split inside it). Nothing is lost when the
+    text fits; when it doesn't, the last page ends by saying how much was left out."""
+    pages = split_pages(text, size)
+    if len(pages) <= n:
+        return pages
+
+    def notice(left_out: int) -> str:
+        return (f"\n[MS4CC: about {left_out:,} characters of session context did not fit in {n} parts "
+                f"and were left out here. The full sources are {IDENTITY_FILE}, {USER_FILE}, "
+                f"{HANDOFF_PATH} and the memory files in {MEMORY_DIR}; read what you need.]")
+    rest = "\n".join(pages[n - 1:])
+    last = rest[: _fit(rest, max(0, size - units(notice(units(rest)))))]  # sized by an upper bound
+    return pages[: n - 1] + [last + notice(units(rest) - units(last))]
+
+
+def split_pages(text: str, size: int = PAGE_CHARS) -> list[str]:
+    """Every page of text, at most `size` UTF-16 units each, with no limit on their number."""
+    pages: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for line in text.split("\n"):
+        while units(line) > size:
+            if cur:
+                pages.append("\n".join(cur))
+                cur, cur_len = [], 0
+            cut = _fit(line, size)
+            pages.append(line[:cut])
+            line = line[cut:]
+        extra = units(line) + (1 if cur else 0)
+        if cur and cur_len + extra > size:
+            pages.append("\n".join(cur))
+            cur, cur_len = [line], units(line)
+        else:
+            cur.append(line)
+            cur_len += extra
+    if cur:
+        pages.append("\n".join(cur))
+    return pages
+
+
+def page_wrapper(page: str, k: int, n: int) -> str:
+    return (f'<session-context part="{k}/{n}">\n'
+            f"{page}\n"
+            "</session-context>")
+
+
 def main():
     if "--self-test" in sys.argv:
         sys.exit(_self_test())
@@ -1252,59 +1517,79 @@ def main():
     cwd = os.getcwd()
     active_projects = infer_active_projects(cwd)
 
-    if not IDENTITY_FILE.exists():
-        context = first_run_invitation()
-    else:
-        try:
-            context = assemble_context(active_projects)
-        except Exception as e:  # noqa: BLE001
-            # LAST-RESORT GUARD. Assembly must never take the session to zero.
-            #
-            # Memory files are hand-edited by design, so a malformed one is a
-            # normal input, not an exceptional one. Twice now a single bad field
-            # has raised out of assembly and made the hook emit NOTHING — no
-            # identity, no user, no constitution — which is silent from inside
-            # the session, because a hook that prints nothing is indistinguishable
-            # from a hook with nothing to add:
-            #
-            #   #71  weight() raised TypeError on a bare-scalar `projects`
-            #   #95  memory_index built a sort key with chr(255 - ord(c)), which
-            #        goes negative on any non-ASCII char — one en-dash in one
-            #        date zeroed the entire injection
-            #
-            # Both were one-line bugs; the CLASS is what needs the guard. Cairn
-            # argued this from my own words and he is right: a partial catalogue
-            # with an honest count beats nothing at all, and that reasoning holds
-            # for the whole injection, not just the index.
-            #
-            # So: fall back to identity + user + a directly-read constitution,
-            # bypassing ranking, weighting and the index generator entirely —
-            # every component that could have been the thing that raised.
-            print(f"[session_start] ASSEMBLY FAILED ({type(e).__name__}: {e}) — "
-                  f"falling back to identity + constitution only", file=sys.stderr)
-            traceback.print_exc(file=sys.stderr)
-            context = minimal_context(e)
+    page = parse_page_arg(sys.argv)
+    takes_handoff = source in ("compact", "resume", "startup")
+    handoff = handoff_block(source, HANDOFF_MAX_UNITS if page else None) if takes_handoff else ""
+    if page:
+        set_page_budget(page[1], handoff)
 
-    # Wrap in a clear tag so the model sees this as orchestrator context.
-    wrapped = f"<orchestrator-context>\n{context}\n</orchestrator-context>"
+    def build() -> str:
+        if not IDENTITY_FILE.exists():
+            context = first_run_invitation()
+        else:
+            try:
+                context = assemble_context(active_projects)
+            except Exception as e:  # noqa: BLE001
+                # LAST-RESORT GUARD. Assembly must never take the session to zero.
+                #
+                # Memory files are hand-edited by design, so a malformed one is a
+                # normal input, not an exceptional one. Twice now a single bad field
+                # has raised out of assembly and made the hook emit NOTHING — no
+                # identity, no user, no constitution — which is silent from inside
+                # the session, because a hook that prints nothing is indistinguishable
+                # from a hook with nothing to add:
+                #
+                #   #71  weight() raised TypeError on a bare-scalar `projects`
+                #   #95  memory_index built a sort key with chr(255 - ord(c)), which
+                #        goes negative on any non-ASCII char — one en-dash in one
+                #        date zeroed the entire injection
+                #
+                # Both were one-line bugs; the CLASS is what needs the guard. Cairn
+                # argued this from my own words and he is right: a partial catalogue
+                # with an honest count beats nothing at all, and that reasoning holds
+                # for the whole injection, not just the index.
+                #
+                # So: fall back to identity + user + a directly-read constitution,
+                # bypassing ranking, weighting and the index generator entirely —
+                # every component that could have been the thing that raised.
+                print(f"[session_start] ASSEMBLY FAILED ({type(e).__name__}: {e}) — "
+                      f"falling back to identity + constitution only", file=sys.stderr)
+                traceback.print_exc(file=sys.stderr)
+                context = minimal_context(e)
 
-    # Prepend the previous session's handoff so continuity survives the context
-    # boundary — whether that's a compaction (lossy summary), a fresh relaunch
-    # (startup), or a --resume. All three benefit from the pre-boundary self's
-    # "first action on resume" pointer; only the framing differs (see handoff_block).
-    # `clear` is intentionally excluded: /clear means "give me a clean slate."
-    if source in ("compact", "resume", "startup"):
-        handoff = handoff_block(source)
+        # Wrap in a clear tag so the model sees this as orchestrator context.
+        wrapped = f"<orchestrator-context>\n{context}\n</orchestrator-context>"
+
+        # Prepend the previous session's handoff so continuity survives the context
+        # boundary — whether that's a compaction (lossy summary), a fresh relaunch
+        # (startup), or a --resume. All three benefit from the pre-boundary self's
+        # "first action on resume" pointer; only the framing differs (see handoff_block).
+        # `clear` is intentionally excluded: /clear means "give me a clean slate."
         if handoff:
             wrapped = handoff + "\n\n" + wrapped
+        return wrapped
+
+    if page:
+        # One text for every page of this SessionStart (see shared_page_text).
+        wrapped = shared_page_text(str(hook_input.get("session_id") or ""), source, page[1],
+                                   lambda: fit_to_pages(build, page[1]))
+    else:
+        wrapped = build()
 
     # Deferred "embed after compact" stays COMPACT-ONLY: it re-embeds the archived
     # pre-compaction transcript (post-compaction the live JSONL is the lossy summary,
     # so the archive is the only full copy). On startup/resume the normal
     # /checkpoint + session_end path owns embedding, so kicking it here would be
     # redundant work on the critical path.
-    if source == "compact":
-        kick_deferred_embed()
+    if source == "compact" and (not page or page[0] == 1):
+        kick_deferred_embed()  # once, not once per page
+
+    if page:
+        k, n = page
+        pages = paginate(wrapped, n)
+        if k > len(pages):
+            return  # this part has nothing to carry
+        wrapped = page_wrapper(pages[k - 1], k, len(pages))
 
     # Emit in Claude Code's hook output format.
     output = {
