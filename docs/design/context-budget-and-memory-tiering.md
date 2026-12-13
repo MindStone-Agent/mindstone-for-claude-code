@@ -220,34 +220,54 @@ computed before the cut.
 
 ### 4.6 Paged output: the hook context cap (2026-12-13)
 
-Claude Code caps a hook's `additionalContext` at 10,000 characters. A longer output is saved to
-a file and the model sees a 2 KB preview. On Hearth's box the single SessionStart output was
-94 KB, so identity, user and the constitution reached the agent only as that preview; the
-80,000-character budget above assumed the whole block was injected.
+Claude Code's hooks documentation caps a hook's `additionalContext` at 10,000 characters per hook;
+a longer output is saved to a file and the model sees a short preview. On Hearth's box the single
+SessionStart output was 94 KB, so identity, user and the constitution reached the agent only as
+that preview; the 80,000-character budget above assumed the whole block was injected. The hooks
+for one event run in parallel, and the documentation doesn't say in which order their outputs
+reach the model, so each page says which part it is.
 
-The settings fragment now registers `session_start.py` six times, as `--page 1/6` through
-`--page 6/6`. Claude Code starts the six processes together. Each one:
+The settings fragment registers `session_start.py` six times, as `--page 1/6` through
+`--page 6/6`. Sizes here are counted in UTF-16 code units (an emoji counts twice), which is never
+less than a count of characters, so a page under 10,000 units is under the cap however Claude Code
+counts. Each process:
 
-1. takes the shared text for this SessionStart, or builds it (`shared_page_text`). The first
-   process to take a lock builds the text: the handoff, then the `<orchestrator-context>`
-   block, with ranking's clock frozen to the hour. It saves the text to a private folder in the
-   temp directory, and the other processes read that copy. So every page splits one text, even
-   when the hour turns or a file changes between two processes. The copy is keyed by the
-   session, the event (`source`), the page count and the handoff's mtime, which PreCompact
-   rewrites before every compaction. A copy older than 30 seconds is another event's and is
-   rebuilt. A folder that is not this user's private folder, a lock held for 10 seconds, or any
-   other failure of the share means the process builds the text itself;
-2. admits items against what the pages hold (`6 × PAGE_CHARS`, minus the handoff and a margin),
-   so narrative bodies and the tail of the index are deferred by the rules above rather than cut
-   off by the page split;
-3. splits the text between lines into pages of at most `PAGE_CHARS` (9,500) UTF-16 units, the
-   unit Claude Code counts the cap in, and prints only its own page, wrapped as
-   `<session-context part="k/n">`; a page past the end prints nothing.
+1. caps the handoff at two pages (`HANDOFF_MAX_UNITS`): it keeps the head, where the handoff
+   states what is live, and the last half page, where PreCompact appends the recent exchange, and
+   says between them how many characters are left in the file. Identity, the user and the
+   constitution follow the handoff, so a handoff of any size can't push them off the last page;
+2. sets the budget to what six pages hold after the handoff and a margin, or to
+   `MS4CC_CONTEXT_BUDGET_CHARS` when that is smaller;
+3. takes the shared text for this SessionStart, or builds it (`shared_page_text`). The first
+   process to take a lock builds the text and saves it to a private folder in the temp directory,
+   and the others read that copy, so every page splits one text even when the hour turns or a file
+   changes between two processes. The copy is keyed by the session, the event (`source`), the page
+   count and the handoff's mtime, which PreCompact rewrites before every compaction. A copy older
+   than 30 seconds is another event's and is rebuilt, and copies are removed after ten minutes. A
+   folder that is not this user's private folder, a link where a file should be, a lock held for
+   10 seconds, or any other failure of the share means the process builds the text itself (the
+   lock timeout says so on stderr);
+4. fits the text to the pages (`fit_to_pages`): admission counts characters and can't see
+   headings, notices or the room lost where a page breaks between lines, so the builder measures
+   the real pages and lowers the budget by what overflowed until the text fits, at most 8 times.
+   The rules above then decide what is deferred and the in-band notices name it, instead of the
+   split cutting the end off;
+5. splits the text between lines into pages of at most `PAGE_CHARS` (9,500) units and prints only
+   its own page, wrapped as `<session-context part="k/n">`; a page past the end prints nothing.
 
-Measured on Hearth's store (2026-12-13): six pages of 8,849 to 9,546 UTF-16 units, the
-constitution complete (44/44), narratives deferred to disk and recall, the index rationed to the
-last page; all six processes together took 0.10 seconds. Without `--page`, the hook prints one
-block as before.
+`session_start.py --check` measures what a live session gets: six pages after the largest handoff
+(compact framing, capped), fitted. It fails on a missing binding rule, a missing index, or text
+that needs more pages than the fragment registers, and reports every failure. `--check --unpaged`
+keeps the old single-block measurement.
+
+Measured on Hearth's store (2026-12-13): six pages of 8,849 to 9,546 units, the constitution
+complete (44/44), narratives deferred to disk and recall, the index rationed to the last page; all
+six processes together took 0.10 seconds. Without `--page`, the hook prints one block as before.
+
+**Rolling back.** The six entries come from the fragment, not the hook. Rolling the hook back to a
+version without `--page` while the six entries stay in settings.json prints the whole block six
+times and starts the deferred embed six times after a compaction; re-run `./orchestrator/bootstrap.sh`
+after any rollback.
 
 ## 5. Sequencing — retrieval reliability comes first
 

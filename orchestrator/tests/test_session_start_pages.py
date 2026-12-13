@@ -28,6 +28,11 @@ import session_start as ss  # noqa: E402
 HOOK_CAP = 10_000
 
 
+def u16(s: str) -> int:
+    """UTF-16 units counted here, never with ss.units, so a mutant of units() can't grade itself."""
+    return len(s.encode("utf-16-le")) // 2
+
+
 # ---------------------------------------------------------------- the parts
 
 @pytest.mark.parametrize("argv,want", [
@@ -195,14 +200,14 @@ def test_pages_are_measured_in_utf16_units():
     """Claude Code counts the cap in UTF-16 units: an emoji counts twice."""
     text = "\n".join("\U0001F600" * (i % 60) + f" {i}" for i in range(900))
     pages = ss.paginate(text, 40, size=2000)
-    assert all(ss.units(p) <= 2000 for p in pages)
+    assert all(u16(p) <= 2000 for p in pages)
     assert "\n".join(pages) == text
 
 
 def test_a_long_line_of_emoji_is_split_under_the_cap():
     text = "a\n" + "\U0001F600" * 3000 + "\nb"
     pages = ss.paginate(text, 10, size=2000)
-    assert all(ss.units(p) <= 2000 for p in pages)
+    assert all(u16(p) <= 2000 for p in pages)
     assert "".join(pages).replace("\n", "") == text.replace("\n", "")
 
 
@@ -210,7 +215,7 @@ def test_the_left_out_notice_fits_in_utf16_units():
     text = "\n".join("\U0001F600" * 70 for _ in range(400))
     pages = ss.paginate(text, 2, size=2000)
     assert len(pages) == 2 and "did not fit in 2 parts" in pages[-1]
-    assert all(ss.units(p) <= 2000 for p in pages)
+    assert all(u16(p) <= 2000 for p in pages)
 
 
 # ---------------------------------------------------------------- one text for every page
@@ -327,3 +332,158 @@ def test_a_share_folder_others_can_reach_is_not_used(tmp_path, monkeypatch, make
     monkeypatch.setattr(ss, "HANDOFF_PATH", tmp_path / "none.md")
     assert ss.shared_page_text("s1", "startup", 6, lambda: "built here") == "built here"
     assert not list(share.iterdir())
+
+
+
+# ---------------------------------------------------------------- a large handoff (round 1 S2-1)
+
+PARA = "The agent keeps the binding rules in view while the reviewer checks the build. " * 8
+
+
+def _write_handoff(text):
+    ss.HANDOFF_PATH.write_text(text)
+    t = time.time_ns() + 5_000_000
+    os.utime(ss.HANDOFF_PATH, ns=(t, t))
+
+
+def test_a_huge_handoff_keeps_its_head_and_its_tail(orch):
+    run, _ = orch
+    _write_handoff("# Handoff\nRIGHT NOW: HEAD-MARKER live state\n\n" + "\n\n".join([PARA] * 80)
+                   + "\n\n## RECENT TAIL\n- TAIL-MARKER the last exchange")
+    pages = _pages(run)
+    joined = "\n".join(pages)
+    assert all(u16(p) <= HOOK_CAP for p in pages)
+    assert "HEAD-MARKER" in pages[0] and "TAIL-MARKER" in joined
+    assert "characters of this handoff are not shown here" in joined and str(ss.HANDOFF_PATH) in joined
+    assert "did not fit in" not in joined
+    for i in range(60):
+        assert f"Rule {i:02d} always holds" in joined
+
+
+def test_identity_and_user_survive_a_70k_handoff(orch):
+    run, _ = orch
+    _write_handoff("# Handoff\nRIGHT NOW: big\n\n" + "\n\n".join([PARA] * 110))
+    joined = "\n".join(_pages(run))
+    assert "I am the test agent." in joined and "The operator." in joined
+    assert "did not fit in" not in joined
+
+
+def test_the_handoff_cap_counts_what_it_leaves_out():
+    content = "\n".join(f"line {i:04d} " + "x" * 70 for i in range(2000))
+    capped = ss.cap_handoff(content, 6000)
+    assert u16(capped) <= 6000
+    head, rest = capped.split("\n\n[MS4CC: about ", 1)
+    said = int(rest.split(" ", 1)[0].replace(",", ""))
+    tail = rest.split("]\n\n", 1)[1]
+    assert content.startswith(head) and content.endswith(tail)
+    assert said == u16(content) - u16(head) - u16(tail)
+    assert head.endswith(f"x" * 70) and tail.startswith("line "), "the cut is between lines"
+
+
+def test_a_single_block_keeps_the_whole_handoff(orch):
+    run, _ = orch
+    _write_handoff("# Handoff\nRIGHT NOW: big\n\n" + "\n\n".join([PARA] * 80) + "\nEND-OF-HANDOFF")
+    single = run([])
+    assert "END-OF-HANDOFF" in single and "not shown here" not in single
+
+
+def test_the_configured_budget_still_applies_in_paged_mode(orch, monkeypatch):
+    run, _ = orch
+    monkeypatch.setenv("MS4CC_CONTEXT_BUDGET_CHARS", "12000")
+    seen = []
+    real = ss.assemble_context
+
+    def spy(active):
+        seen.append(ss.context_budget_chars())
+        return real(active)
+    monkeypatch.setattr(ss, "assemble_context", spy)
+    run(["--page", "1/6"])
+    assert seen and max(seen) <= 12000
+
+
+# ---------------------------------------------------------------- the share's housekeeping (round 1 nits)
+
+def test_old_copies_are_pruned_and_a_held_lock_is_not(tmp_path, monkeypatch):
+    share = tmp_path / "share"
+    monkeypatch.setattr(ss, "PAGE_SHARE_DIR", share)
+    monkeypatch.setattr(ss, "HANDOFF_PATH", tmp_path / "none.md")
+    ss.shared_page_text("s-stale", "startup", 6, lambda: "nobody comes back for this")
+    ss.shared_page_text("s-old", "startup", 6, lambda: "old text")
+    old = time.time() - 900  # a copy is reused for seconds: fifteen minutes is past keeping
+    for f in share.iterdir():
+        os.utime(f, (old, old))
+    ss.shared_page_text("s-old", "startup", 6, lambda: "rebuilt")  # takes the old lock again
+    ss.shared_page_text("s-new", "startup", 6, lambda: "new text")
+    names = {f.suffix for f in share.iterdir()}
+    assert not any("nobody comes back" in f.read_text() for f in share.glob("*.txt")), "a stale copy was kept"
+    assert len(list(share.glob("*.txt"))) == 2, "the copy in use was pruned, or the old one kept"
+    assert len(list(share.glob("*.lock"))) == 2, "a lock taken again was pruned while in use"
+    assert all(time.time() - f.lstat().st_mtime < 900 for f in share.iterdir())
+    assert names == {".txt", ".lock"}
+
+
+def test_a_link_planted_at_the_saved_copy_is_not_followed(tmp_path, monkeypatch):
+    share = tmp_path / "share"
+    monkeypatch.setattr(ss, "PAGE_SHARE_DIR", share)
+    monkeypatch.setattr(ss, "HANDOFF_PATH", tmp_path / "none.md")
+    ss.shared_page_text("s1", "startup", 6, lambda: "first")
+    saved = next(share.glob("*.txt"))
+    (tmp_path / "evil.txt").write_text("PLANTED TEXT")
+    saved.unlink()
+    saved.symlink_to(tmp_path / "evil.txt")
+    assert ss.shared_page_text("s1", "startup", 6, lambda: "built here") == "built here"
+
+
+def test_a_lock_that_never_frees_says_so_on_stderr(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(ss, "PAGE_SHARE_DIR", tmp_path / "share")
+    monkeypatch.setattr(ss, "HANDOFF_PATH", tmp_path / "none.md")
+    monkeypatch.setattr(ss, "PAGE_SHARE_LOCK_SECONDS", 0.1)
+    ss.shared_page_text("s1", "startup", 6, lambda: "first")
+    lock = next((tmp_path / "share").glob("*.lock"))
+    with open(lock, "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert ss.shared_page_text("s1", "startup", 6, lambda: "own") == "own"
+    assert "no lock after" in capsys.readouterr().err
+
+
+
+# ---------------------------------------------------------------- --check in paged mode (round 1 S2-2)
+
+def _check(monkeypatch, *flags):
+    monkeypatch.setattr(ss, "PAGE_BUDGET", None)
+    monkeypatch.setattr(sys, "argv", ["session_start.py", "--check", *flags])
+    out = io.StringIO()
+    with redirect_stdout(out), redirect_stderr(io.StringIO()):
+        rc = ss.check_mode()
+    return rc, out.getvalue()
+
+
+def test_check_passes_a_healthy_paged_store_and_reports_its_pages(orch, monkeypatch):
+    rc, out = _check(monkeypatch)
+    assert rc == 0, out
+    assert "pages " in out and "of 6" in out
+
+
+def test_check_fails_when_the_text_needs_more_pages_than_registered(orch, monkeypatch):
+    """Admission can admit every rule while the pages still overflow (a huge identity):
+    only the page count shows that the split would cut the end off."""
+    ss.IDENTITY_FILE.write_text("# Identity\nI am the test agent.\n" + "\n".join([PARA] * 120))
+    rc, out = _check(monkeypatch)
+    assert rc == 1 and "pages and only 6 are registered" in out, out
+    assert "binding rule(s) did not reach context" in out, "every failure is reported, not only the first"
+
+
+def test_paged_check_does_not_fail_on_headroom_alone(orch, monkeypatch):
+    """Paged, the fit may lower the budget below the required items while the pages still
+    hold everything: what fails is a lost rule, a lost index or too many pages."""
+    real = ss.assemble_context
+
+    def assemble(active):
+        out = real(active)
+        ss.LAST_ASSEMBLY["over_budget"] = True
+        return out
+    monkeypatch.setattr(ss, "assemble_context", assemble)
+    rc, out = _check(monkeypatch)
+    assert rc == 0, out
+    rc, out = _check(monkeypatch, "--unpaged")
+    assert rc == 1 and "required items alone exceed the budget" in out

@@ -917,7 +917,7 @@ def read_hook_input() -> dict:
         return {}
 
 
-def handoff_block(source: str) -> str:
+def handoff_block(source: str, max_units: int | None = None) -> str:
     """Surface the handoff the previous session left in .handoff.md so continuity
     survives ANY context boundary — a compaction, a fresh relaunch (startup), or a
     --resume. Framing adapts to the source: a compaction produces a lossy summary,
@@ -949,16 +949,33 @@ def handoff_block(source: str) -> str:
                 "read it FIRST and resume from it. If you're starting something unrelated, just register",
                 f"where things stood and proceed — don't force it. Full file: `{HANDOFF_PATH}`.",
             ]
-        return "\n".join([
-            '<session-handoff priority="CRITICAL">',
-            *intro,
-            "",
-            content,
-            "</session-handoff>",
-        ])
+        frame = ['<session-handoff priority="CRITICAL">', *intro, "", "", "</session-handoff>"]
+        if max_units is not None:
+            content = cap_handoff(content, max(0, max_units - units("\n".join(frame))))
+        return "\n".join([*frame[:-2], content, frame[-1]])
     except Exception as e:
         print(f"[session_start] handoff read failed ({e})", file=sys.stderr)
         return ""
+
+
+def cap_handoff(content: str, room: int) -> str:
+    """The handoff within `room` UTF-16 units: in paged mode identity, the user and the
+    constitution follow it, and a handoff of any size must not push them off the last page.
+    Keeps the head (where the handoff states what is live) and the tail (the recent exchange
+    PreCompact appends), cut between lines, and says how much is between them and where."""
+    if units(content) <= room:
+        return content
+    tail_room = min(HANDOFF_TAIL_UNITS, room // 4)
+    head_room = max(0, room - tail_room - 400)  # the marker
+    head = content[: _fit(content, head_room)]
+    if "\n" in head:
+        head = head[: head.rindex("\n")]
+    tail = content[len(content) - _fit(content[::-1], tail_room):]
+    if "\n" in tail[:-1]:
+        tail = tail[tail.index("\n") + 1:]
+    left_out = units(content) - units(head) - units(tail)
+    return (f"{head}\n\n[MS4CC: about {left_out:,} characters of this handoff are not shown here. "
+            f"They are in `{HANDOFF_PATH}`; read them there before acting on it.]\n\n{tail}")
 
 
 def kick_deferred_embed() -> None:
@@ -1051,11 +1068,29 @@ def check_mode() -> int:
         print("[check] no IDENTITY.md — first-run install, nothing to verify.")
         return 0
 
-    assemble_context(infer_active_projects(os.getcwd()))
+    # Measure what a live session gets: the pages the fragment registers, after the largest
+    # handoff a session carries (compact framing, capped as in paged mode), fitted to the
+    # pages. `--check --unpaged` keeps the old single-block measurement.
+    paged = "--unpaged" not in sys.argv
+    active = infer_active_projects(os.getcwd())
+    if paged:
+        handoff = handoff_block("compact", HANDOFF_MAX_UNITS)
+        set_page_budget(SESSION_PAGES, handoff)
+
+        def build() -> str:
+            wrapped = f"<orchestrator-context>\n{assemble_context(active)}\n</orchestrator-context>"
+            return handoff + "\n\n" + wrapped if handoff else wrapped
+        text = fit_to_pages(build, SESSION_PAGES)
+        all_pages = split_pages(text)
+    else:
+        assemble_context(active)
     r = LAST_ASSEMBLY
+    if paged:
+        print(f"pages           {min(len(all_pages), SESSION_PAGES)} of {SESSION_PAGES}, largest "
+              f"{max(units(p) for p in all_pages):,} UTF-16 units (cap 10,000); handoff {units(handoff):,}")
     print(f"budget          {r['budget']:,} chars")
-    print(f"emitted         {r['emitted']:,} ({r['emitted']/r['budget']*100:.1f}%)  "
-          f"<- what actually reaches context")
+    share = f"{r['emitted']/r['budget']*100:.1f}%" if r["budget"] else "budget fitted to 0"
+    print(f"emitted         {r['emitted']:,} ({share})  <- what actually reaches context")
     print(f"  of which      {r['used']:,} admitted items + {r['notice_chars']:,} in-band notice")
     print(f"items           {r['items_admitted']}/{r['items_total']} admitted")
     print(f"CONSTITUTION    {r['invariants_admitted']}/{r['invariants_total']} binding rules  "
@@ -1067,16 +1102,27 @@ def check_mode() -> int:
     # Gate on the constitution, NOT on narrative coverage. Failing because a body
     # was deferred would fire on every healthy run at store scale and train
     # everyone to ignore it -- the alarm that cries wolf is worse than no alarm.
+    # Every failure is reported, not only the first: a store that overflows the pages
+    # usually loses rules too, and the fix for each is different.
+    failed = False
+    if paged and len(all_pages) > SESSION_PAGES:
+        print(f"\nFAIL — the session context needs {len(all_pages)} pages and only {SESSION_PAGES} are "
+              "registered: the split would cut the end off.")
+        failed = True
     if r["missing_invariants"]:
         print(f"\nFAIL — {len(r['missing_invariants'])} binding rule(s) did not reach context:")
         for name in r["missing_invariants"]:
             print(f"  - {name}")
-        return 1
+        failed = True
     if not r["index_present"]:
         print("\nFAIL — the memory index did not load; the agent cannot see what exists.")
-        return 1
-    if r["over_budget"]:
+        failed = True
+    # Paged, the fit lowers the budget below the required items when it must, and what
+    # counts is whether anything was lost: the page count, the rules and the index above.
+    if r["over_budget"] and not paged:
         print("\nFAIL — required items alone exceed the budget. Nothing dropped, no headroom.")
+        failed = True
+    if failed:
         return 1
 
     deferred = len(r["omitted"])
@@ -1272,6 +1318,10 @@ PAGE_CHARS = 9500          # leaves room for the part header under the 10,000 ca
 PAGE_SLACK = 1500          # headings, separators and notices the budget doesn't count
 PAGE_SHARE_SECONDS = 30    # the pages of one SessionStart start within a second
 PAGE_SHARE_LOCK_SECONDS = 10
+PAGE_SHARE_KEEP_SECONDS = 600  # saved copies are reused within seconds; prune after ten minutes
+SESSION_PAGES = 6          # the pages settings.fragment.json registers (--page k/6)
+HANDOFF_MAX_UNITS = 2 * PAGE_CHARS   # the handoff takes at most two of the pages
+HANDOFF_TAIL_UNITS = PAGE_CHARS // 2  # of which the end of the file (PreCompact's recent tail)
 PAGE_SHARE_DIR = Path(tempfile.gettempdir()) / f"ms4cc-session-pages-{os.getuid()}"
 
 
@@ -1297,6 +1347,7 @@ def shared_page_text(session_id: str, source: str, n: int, build) -> str:
     and is rebuilt. Any failure of the share falls back to building here."""
     if not session_id:
         return build()
+    text = None
     try:
         handoff_mtime = HANDOFF_PATH.stat().st_mtime_ns if HANDOFF_PATH.exists() else 0
         key = hashlib.sha256(f"{ORCHESTRATOR_DIR}|{session_id}|{source}|{n}|{handoff_mtime}".encode()).hexdigest()[:32]
@@ -1307,7 +1358,9 @@ def shared_page_text(session_id: str, source: str, n: int, build) -> str:
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
             raise OSError(f"{PAGE_SHARE_DIR} is not a private folder of this user")
         saved = PAGE_SHARE_DIR / f"{key}.txt"
-        with open(PAGE_SHARE_DIR / f"{key}.lock", "a") as lock:
+        # O_NOFOLLOW on every open as well as the folder check: a link is never followed.
+        lock_fd = os.open(PAGE_SHARE_DIR / f"{key}.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(lock_fd, "w") as lock:
             deadline = time.monotonic() + PAGE_SHARE_LOCK_SECONDS
             while True:
                 try:
@@ -1315,26 +1368,65 @@ def shared_page_text(session_id: str, source: str, n: int, build) -> str:
                     break
                 except BlockingIOError:
                     if time.monotonic() > deadline:
+                        print(f"[session_start] page share: no lock after {PAGE_SHARE_LOCK_SECONDS}s; "
+                              "this page builds its own text, which may differ from the others'", file=sys.stderr)
                         return build()
                     time.sleep(0.01)
-            if saved.exists() and time.time() - saved.stat().st_mtime < PAGE_SHARE_SECONDS:
-                return saved.read_text(encoding="utf-8")
+            os.utime(lock.fileno())  # a lock in use is never old enough to prune
+            try:
+                fd = os.open(saved, os.O_RDONLY | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                fd = None
+            if fd is not None:
+                with os.fdopen(fd, "r", encoding="utf-8") as f:
+                    if time.time() - os.fstat(f.fileno()).st_mtime < PAGE_SHARE_SECONDS:
+                        return f.read()
             text = build()
             tmp = saved.with_name(f"{key}.{os.getpid()}.tmp")
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.unlink(tmp)  # a crashed process's leftover with this pid
+            except FileNotFoundError:
+                pass
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(text)
             os.replace(tmp, saved)
-        for old in PAGE_SHARE_DIR.iterdir():  # copies and locks from earlier days
+        for old in PAGE_SHARE_DIR.iterdir():  # a copy is only reused for seconds; keep minutes
             try:
-                if time.time() - old.stat().st_mtime > 86400:
+                if time.time() - old.lstat().st_mtime > PAGE_SHARE_KEEP_SECONDS:
                     old.unlink()
             except OSError:
                 pass
         return text
     except OSError as e:
         print(f"[session_start] page share unavailable ({e}); building this page's text here", file=sys.stderr)
-        return build()
+        return text if text is not None else build()
+
+
+def set_page_budget(n: int, handoff: str) -> None:
+    """Paged mode: the budget is what n pages hold after the handoff, or the configured
+    budget (MS4CC_CONTEXT_BUDGET_CHARS) when that is smaller; the clock is frozen to the hour."""
+    global PAGE_BUDGET, NOW_OVERRIDE
+    PAGE_BUDGET = None
+    PAGE_BUDGET = min(context_budget_chars(), max(0, n * PAGE_CHARS - units(handoff) - PAGE_SLACK))
+    NOW_OVERRIDE = datetime.now(tz=timezone.utc).replace(minute=0, second=0, microsecond=0)
+
+
+def fit_to_pages(build, n: int) -> str:
+    """Admission counts characters and can't see headings, notices or the room lost where a
+    page breaks between lines. So build, measure the real pages, and lower the budget by what
+    overflowed until the text fits n pages (at most 8 rebuilds of about 0.07 s): the existing
+    rules then decide what is deferred and the in-band notices name it, instead of the split
+    cutting the end off."""
+    global PAGE_BUDGET
+    text = build()
+    for _ in range(8):
+        over = split_pages(text)[n:]
+        if not over or not PAGE_BUDGET:
+            break
+        PAGE_BUDGET = max(0, PAGE_BUDGET - units("\n".join(over)) - PAGE_CHARS // 20)
+        text = build()
+    return text
 
 
 def parse_page_arg(argv: list[str]) -> tuple[int, int] | None:
@@ -1358,6 +1450,21 @@ def paginate(text: str, n: int, size: int = PAGE_CHARS) -> list[str]:
     """Split text into at most n pages of at most `size` UTF-16 units, breaking only between
     lines (a single line longer than a page is split inside it). Nothing is lost when the
     text fits; when it doesn't, the last page ends by saying how much was left out."""
+    pages = split_pages(text, size)
+    if len(pages) <= n:
+        return pages
+
+    def notice(left_out: int) -> str:
+        return (f"\n[MS4CC: about {left_out:,} characters of session context did not fit in {n} parts "
+                f"and were left out here. The full sources are {IDENTITY_FILE}, {USER_FILE}, "
+                f"{HANDOFF_PATH} and the memory files in {MEMORY_DIR}; read what you need.]")
+    rest = "\n".join(pages[n - 1:])
+    last = rest[: _fit(rest, max(0, size - units(notice(units(rest)))))]  # sized by an upper bound
+    return pages[: n - 1] + [last + notice(units(rest) - units(last))]
+
+
+def split_pages(text: str, size: int = PAGE_CHARS) -> list[str]:
+    """Every page of text, at most `size` UTF-16 units each, with no limit on their number."""
     pages: list[str] = []
     cur: list[str] = []
     cur_len = 0
@@ -1378,14 +1485,7 @@ def paginate(text: str, n: int, size: int = PAGE_CHARS) -> list[str]:
             cur_len += extra
     if cur:
         pages.append("\n".join(cur))
-    if len(pages) <= n:
-        return pages
-    left_out = sum(units(p) + 1 for p in pages[n - 1:])
-    notice = (f"\n[MS4CC: about {left_out:,} characters of session context did not fit in {n} parts. "
-              f"The full sources are {IDENTITY_FILE}, {USER_FILE}, {HANDOFF_PATH} and the memory "
-              f"files in {MEMORY_DIR}; read what you need.]")
-    last = pages[n - 1][: _fit(pages[n - 1], max(0, size - units(notice)))]
-    return pages[: n - 1] + [last + notice]
+    return pages
 
 
 def page_wrapper(page: str, k: int, n: int) -> str:
@@ -1405,11 +1505,10 @@ def main():
     active_projects = infer_active_projects(cwd)
 
     page = parse_page_arg(sys.argv)
-    handoff = handoff_block(source) if source in ("compact", "resume", "startup") else ""
+    takes_handoff = source in ("compact", "resume", "startup")
+    handoff = handoff_block(source, HANDOFF_MAX_UNITS if page else None) if takes_handoff else ""
     if page:
-        global PAGE_BUDGET, NOW_OVERRIDE
-        PAGE_BUDGET = max(0, page[1] * PAGE_CHARS - len(handoff) - PAGE_SLACK)
-        NOW_OVERRIDE = datetime.now(tz=timezone.utc).replace(minute=0, second=0, microsecond=0)
+        set_page_budget(page[1], handoff)
 
     def build() -> str:
         if not IDENTITY_FILE.exists():
@@ -1459,7 +1558,8 @@ def main():
 
     if page:
         # One text for every page of this SessionStart (see shared_page_text).
-        wrapped = shared_page_text(str(hook_input.get("session_id") or ""), source, page[1], build)
+        wrapped = shared_page_text(str(hook_input.get("session_id") or ""), source, page[1],
+                                   lambda: fit_to_pages(build, page[1]))
     else:
         wrapped = build()
 
