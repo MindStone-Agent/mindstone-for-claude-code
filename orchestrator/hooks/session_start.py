@@ -605,7 +605,18 @@ def assemble_context(active_projects: set) -> str:
         # hold at small budgets as well as large ones.
         spent_above = sum(len(i["text"]) + len("\n\n---\n\n")
                           for i in items if i["tier"] < TIER_INDEX)
-        allocation = max(0, min(int(budget_for_index * memory_index_mod.INDEX_ALLOCATION_FRACTION),
+        # Every name before any narrative body (#168): the share caps the DESCRIPTIONS, never
+        # the roster. With the paged budget, 40% can be less than the names alone cost, and
+        # sizing to the share would hide names while the room left went to narrative bodies.
+        # So the index gets at least the roster (plus its footnote), still capped by what is
+        # left after identity, the user and the constitution; only a store whose names alone
+        # don't fit there lists fewer, with the count.
+        share = int(budget_for_index * memory_index_mod.INDEX_ALLOCATION_FRACTION)
+        # A memory_index without roster_floor (a partial deploy) keeps the old sizing rather
+        # than raising: assembly must never fall to the minimal context over a missing helper.
+        roster_floor = getattr(memory_index_mod, "roster_floor", None)
+        floor = roster_floor(memories) if roster_floor else 0
+        allocation = max(0, min(max(share, floor),
                                 budget_for_index - spent_above - len("\n\n---\n\n")))
         index_text, index_stats = memory_index_mod.build_index(memories, allocation)
         if index_text:
