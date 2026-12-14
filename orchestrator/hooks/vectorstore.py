@@ -199,8 +199,8 @@ class VectorStore:
         import time
         now = int(time.time())
         swapped: list[bool] = []
-        if conn.in_transaction:
-            conn.commit()
+        if conn.in_transaction:  # never commit someone else's half-done writes along with ours
+            raise RuntimeError("replace_groups needs a connection with no open transaction")
         conn.execute("BEGIN IMMEDIATE")  # take the write lock before reading what to delete
         try:
             for old, chunks, vectors in groups:
@@ -220,7 +220,7 @@ class VectorStore:
                     self._insert(conn, chunk, vec, now)
                 swapped.append(True)
             conn.commit()
-        except Exception:
+        except BaseException:  # Ctrl-C too: a half swap must never be left for a later commit
             conn.rollback()
             raise
         return swapped

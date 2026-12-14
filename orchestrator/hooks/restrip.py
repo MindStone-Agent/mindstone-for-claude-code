@@ -8,16 +8,26 @@ This re-chunks the older chunks that are mostly harness text, in place:
    its characters (the pattern the #165 and #176 re-measures used). Chunks that share a line
    form one group (a long turn is split across chunks), and a group is re-chunked whole, so a
    turn is never indexed twice or cut.
-2. Check: a group is replaced only if chunking its lines the pre-#176 way gives back exactly
-   the stored chunks. That proves the lines are the ones the chunks were made from, by this
-   chunker; anything else (an older chunk format, a changed file) is reported and left alone.
+2. Check each group, as the transcript streams (only one group's lines are held at a time):
+   - chunking its lines the pre-#176 way must give back exactly the stored chunks. That proves
+     the lines are the ones the chunks were made from, by this chunker; anything else (an older
+     chunk format, a changed file) is reported and left alone;
+   - no assistant turn may change, and every peer message (as the indexer's own
+     `_peer_messages` finds it) must survive verbatim, turn by turn. By #176's own rule an
+     unclosed peer tag, or a wrapper the indexer doesn't know, is not a peer message;
+   - a group whose new chunks equal its stored ones has nothing to strip and is left alone.
 3. The group that holds a source's last indexed line is left alone, so the incremental
    indexer's resume point (the highest stored end_line) can't move.
 4. The new chunks are embedded into a staging file that keeps its progress, so an interrupted
    run resumes. A failed embed (the embedder's zero vector) stops the run before any swap.
+   A stored vector is reused only for a chunk that is unchanged and not waiting on a re-scrub.
 5. vectors.db is snapshotted with SQLite's backup API, to a new file that is kept. Then each
    source's groups are swapped in ONE transaction, each only if its stored rows are still
-   the ones that were read.
+   the ones that were read and its staged chunks are still the planned ones.
+
+The swap holds the store's write lock for seconds on a large source, and Claude Code's hooks
+wait only 5 s for it, so recall and checkpoints fail meanwhile: run `--apply` with no Claude
+Code session open.
 
 The transcripts are never changed, and the old chunks stay in the snapshot: this corrects
 what was indexed, it doesn't trim the store.
@@ -39,8 +49,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import indexer
 from embedder import scrub
-from indexer import chunk_transcript
 from vectorstore import Chunk, VectorStore, _blob_to_vec, _vec_to_blob, no_lone_surrogates
 
 # The block pattern of the #165 and #176 re-measures: a harness tag with its content, or an
@@ -50,6 +60,14 @@ NOTICE_BLOCK = re.compile(
     r"|local-command-stdout|user-prompt-submit-hook)\b.*?(</\1>|\Z)",
     re.S,
 )
+
+SKIP_TAIL = "holds the last indexed line"
+SKIP_NO_FILE = "transcript file not found"
+SKIP_SHORT = "the transcript is shorter than the chunk"
+SKIP_NOT_OURS = "the stored chunks aren't what this chunker made from these lines"
+SKIP_ASSISTANT = "an assistant turn would change"
+SKIP_PEER = "a peer message would not survive verbatim"
+SKIP_UNCHANGED = "unchanged: nothing to strip"
 
 
 def notice_chars(text: str) -> int:
@@ -95,6 +113,19 @@ class Group:
         h.update(json.dumps(sorted(self.old.items())).encode())
         return h.hexdigest()[:32]
 
+    @property
+    def plan_hash(self) -> str:
+        """The planned new chunks, as the store will keep them."""
+        return chunks_hash(_stored_form(c) for c in self.new)
+
+
+def chunks_hash(forms) -> str:
+    h = hashlib.sha256()
+    for s, e, t in sorted(forms):
+        h.update(f"{s}:{e}:{len(t)}:".encode())
+        h.update(t.encode())
+    return h.hexdigest()
+
 
 def group_rows(rows: list[Row]) -> list[list[Row]]:
     """Rows linked by a shared line, in line order. Rows must be sorted by (start, end, rowid)."""
@@ -110,30 +141,101 @@ def group_rows(rows: list[Row]) -> list[list[Row]]:
     return groups
 
 
-def read_line_ranges(path: Path, ranges: list[tuple[int, int]]) -> dict[tuple[int, int], list[str]]:
-    """Lines start..end (1-indexed, inclusive) of each of the disjoint ranges, numbered as
-    index_transcript numbers them (Path.read_text().split("\\n"): text mode, universal
-    newlines), streaming the file instead of reading it whole."""
+def iter_line_ranges(path: Path, ranges: list[tuple[int, int]]):
+    """Yield (range, lines) for each of the disjoint ranges, in order, as the file streams.
+    Lines are numbered as index_transcript numbers them (Path.read_text().split("\\n"): text
+    mode, universal newlines). A range the file ends inside is yielded with the lines it has."""
     want = sorted(ranges)
-    out: dict[tuple[int, int], list[str]] = {}
-    k = 0
     if not want:
-        return out
+        return
+    k = 0
+    buf: list[str] = []
     with path.open() as f:
         for n, line in enumerate(f, 1):
             if n < want[k][0]:
                 continue
-            out.setdefault(want[k], []).append(line[:-1] if line.endswith("\n") else line)
+            buf.append(line[:-1] if line.endswith("\n") else line)
             if n == want[k][1]:
+                yield want[k], buf
+                buf = []
                 k += 1
                 if k == len(want):
-                    break
-    return out
+                    return
+    yield want[k], buf
+    for r in want[k + 1:]:
+        yield r, []
+
+
+def read_line_ranges(path: Path, ranges: list[tuple[int, int]]) -> dict[tuple[int, int], list[str]]:
+    """iter_line_ranges, collected: for tests and small reads."""
+    return dict(iter_line_ranges(path, ranges))
 
 
 def _stored_form(c: Chunk) -> tuple[int, int, str]:
     """A chunk as the store keeps it (upsert scrubs every chunk's text once more)."""
     return c.start_line, c.end_line, scrub(no_lone_surrogates(c.text))
+
+
+def turn_guard(lines: list[str], first_line: int) -> str:
+    """"" when stripping keeps every assistant turn and every peer message as they were, turn by
+    turn; otherwise the reason to leave the group alone. Uses the indexer's own turn extraction
+    and peer finder, so it can't drift from what #176 strips."""
+    for i, raw in enumerate(lines):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        before = indexer._extract_turn(obj, first_line + i, strip_harness=False)
+        after = indexer._extract_turn(obj, first_line + i, strip_harness=True)
+        if not before:
+            continue
+        if before["role"] == "assistant":
+            if not after or after["content"] != before["content"]:
+                return SKIP_ASSISTANT
+        elif before["role"] == "user":
+            kept = after["content"] if after else ""
+            for a, b in indexer._peer_messages(before["content"]):
+                if before["content"][a:b] not in kept:
+                    return SKIP_PEER
+    return ""
+
+
+def check_group(g: Group, lines: list[str], pending: set[int]) -> None:
+    """Fill in g.new and g.reuse, or g.skip with the reason it is left alone."""
+    if len(lines) != g.end - g.start + 1:
+        g.skip = SKIP_SHORT
+        return
+    text = "\n".join(lines)
+    stored = Counter((r.start, r.end, r.text) for r in g.rows)
+    remade = Counter(_stored_form(c) for c in
+                     indexer.chunk_transcript(text, g.source, start_line_offset=g.start - 1, strip_harness=False))
+    if remade != stored:
+        g.skip = SKIP_NOT_OURS
+        return
+    reason = turn_guard(lines, g.start)
+    if reason:
+        g.skip = reason
+        return
+    new = indexer.chunk_transcript(text, g.source, start_line_offset=g.start - 1)
+    if Counter(_stored_form(c) for c in new) == stored:
+        g.skip = SKIP_UNCHANGED
+        return
+    g.new = new
+    by_form = {(r.start, r.end, r.text): r.rowid for r in g.rows if r.rowid not in pending}
+    for i, c in enumerate(new):
+        rowid = by_form.get(_stored_form(c))
+        if rowid is not None:
+            g.reuse[i] = rowid
+
+
+def _pending_rescrub(conn: sqlite3.Connection) -> set[int]:
+    """Rows a re-scrub has rewritten but not re-embedded yet: their stored vector is stale."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = '_rescrub_pending'").fetchone():
+        return set()
+    return {r for (r,) in conn.execute("SELECT rowid FROM _rescrub_pending")}
 
 
 def plan(conn: sqlite3.Connection, only_source: str | None = None) -> list[Group]:
@@ -142,6 +244,7 @@ def plan(conn: sqlite3.Connection, only_source: str | None = None) -> list[Group
         "SELECT DISTINCT source_path FROM chunks WHERE source_type = 'transcript' ORDER BY source_path")]
     if only_source:
         sources = [s for s in sources if s == only_source]
+    pending = _pending_rescrub(conn)
     picked: list[Group] = []
     for source in sources:
         rows = [Row(*r) for r in conn.execute(
@@ -155,34 +258,19 @@ def plan(conn: sqlite3.Connection, only_source: str | None = None) -> list[Group
         path = Path(source)
         for g in groups:
             if g.end == last:
-                g.skip = "holds the last indexed line"
+                g.skip = SKIP_TAIL
             elif not path.is_file():
-                g.skip = "transcript file not found"
-        todo = [g for g in groups if not g.skip]
-        lines = read_line_ranges(path, [(g.start, g.end) for g in todo]) if todo else {}
-        for g in todo:
-            got = lines.get((g.start, g.end), [])
-            if len(got) != g.end - g.start + 1:
-                g.skip = "the transcript is shorter than the chunk"
-                continue
-            text = "\n".join(got)
-            stored = Counter((r.start, r.end, r.text) for r in g.rows)
-            remade = Counter(_stored_form(c) for c in
-                             chunk_transcript(text, source, start_line_offset=g.start - 1, strip_harness=False))
-            if remade != stored:
-                g.skip = "the stored chunks aren't what this chunker made from these lines"
-                continue
-            g.new = chunk_transcript(text, source, start_line_offset=g.start - 1)
-            by_form = {(r.start, r.end, r.text): r.rowid for r in g.rows}
-            for i, c in enumerate(g.new):
-                rowid = by_form.get(_stored_form(c))
-                if rowid is not None:
-                    g.reuse[i] = rowid
+                g.skip = SKIP_NO_FILE
+        todo = {(g.start, g.end): g for g in groups if not g.skip}
+        if todo:
+            for rng, lines in iter_line_ranges(path, list(todo)):
+                check_group(todo[rng], lines, pending)  # only this group's lines are held
         picked.extend(groups)
     return picked
 
 
-def report(conn: sqlite3.Connection, groups: list[Group], out=sys.stdout) -> dict:
+def report(conn: sqlite3.Connection, groups: list[Group], out=None) -> dict:
+    out = out or sys.stdout
     total = conn.execute("SELECT COUNT(*) FROM chunks WHERE source_type = 'transcript'").fetchone()[0]
     ok = [g for g in groups if not g.skip]
     old_rows = [r for g in ok for r in g.rows]
@@ -203,8 +291,9 @@ def report(conn: sqlite3.Connection, groups: list[Group], out=sys.stdout) -> dic
     }
     for k, v in stats.items():
         print(f"  {k}: {v}", file=out)
-    for g in [g for g in groups if g.skip][:5]:
-        print(f"  left alone: lines {g.start}-{g.end} ({len(g.rows)} chunks): {g.skip}", file=out)
+    for g in groups:
+        if g.skip:
+            print(f"  left alone: {g.source} lines {g.start}-{g.end} ({len(g.rows)} chunks): {g.skip}", file=out)
     return stats
 
 
@@ -215,7 +304,8 @@ class EmbedFailed(RuntimeError):
 def _staging(path: Path) -> sqlite3.Connection:
     st = sqlite3.connect(path)
     st.executescript("""
-        CREATE TABLE IF NOT EXISTS staged_group (key TEXT PRIMARY KEY, source TEXT NOT NULL, chunks INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS staged_group (key TEXT PRIMARY KEY, source TEXT NOT NULL, chunks INTEGER NOT NULL,
+            plan_hash TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS staged_chunk (key TEXT NOT NULL, idx INTEGER NOT NULL, start_line INTEGER NOT NULL,
             end_line INTEGER NOT NULL, text TEXT NOT NULL, metadata_json TEXT NOT NULL, vec BLOB NOT NULL,
             PRIMARY KEY (key, idx));
@@ -225,9 +315,10 @@ def _staging(path: Path) -> sqlite3.Connection:
 
 
 def embed_into_staging(store: VectorStore, embedder, groups: list[Group], staging: Path,
-                       batch: int = 256, out=sys.stdout) -> int:
+                       batch: int = 256, out=None) -> int:
     """Embed every replaced group's new chunks into the staging file; a group is recorded only
     when all of its chunks are. Groups staged by an earlier run are kept. Returns chunks embedded."""
+    out = out or sys.stdout
     st = _staging(staging)
     conn = store._conn_or_init()
     done = {k for (k,) in st.execute("SELECT key FROM staged_group")}
@@ -263,7 +354,8 @@ def embed_into_staging(store: VectorStore, embedder, groups: list[Group], stagin
                 s, e, text = _stored_form(c)
                 st.execute("INSERT OR REPLACE INTO staged_chunk VALUES (?, ?, ?, ?, ?, ?, ?)",
                            (g.key, i, s, e, text, json.dumps(c.metadata), blob))
-            st.execute("INSERT OR REPLACE INTO staged_group VALUES (?, ?, ?)", (g.key, g.source, len(g.new)))
+            st.execute("INSERT OR REPLACE INTO staged_group VALUES (?, ?, ?, ?)",
+                       (g.key, g.source, len(g.new), g.plan_hash))
             done.add(g.key)
         st.commit()
         embedded += len(texts)
@@ -285,9 +377,10 @@ def snapshot(store: VectorStore, dest: Path) -> None:
 
 
 def swap(store: VectorStore, groups: list[Group], staging: Path) -> dict:
-    """Each source's staged groups in one transaction. Returns swapped and stale counts."""
+    """Each source's staged groups in one transaction. Returns swapped, stale and mismatched counts.
+    A group whose staged chunks aren't the planned ones (`staged_mismatch`) is left alone."""
     st = _staging(staging)
-    counts = {"swapped": 0, "stale": 0}
+    counts = {"swapped": 0, "stale": 0, "staged_mismatch": 0}
     by_source: dict[str, list[Group]] = {}
     for g in groups:
         if not g.skip:
@@ -295,13 +388,16 @@ def swap(store: VectorStore, groups: list[Group], staging: Path) -> dict:
     for source, gs in by_source.items():
         batch = []
         for g in gs:
-            n = st.execute("SELECT chunks FROM staged_group WHERE key = ?", (g.key,)).fetchone()
-            if n is None:
+            meta = st.execute("SELECT chunks, plan_hash FROM staged_group WHERE key = ?", (g.key,)).fetchone()
+            if meta is None:
                 raise RuntimeError(f"group {g.key} isn't staged; run the embed step first")
             rows = st.execute("SELECT start_line, end_line, text, metadata_json, vec FROM staged_chunk "
                               "WHERE key = ? ORDER BY idx", (g.key,)).fetchall()
-            if len(rows) != n[0]:
-                raise RuntimeError(f"group {g.key} is staged with {len(rows)} of {n[0]} chunks")
+            if len(rows) != meta[0]:
+                raise RuntimeError(f"group {g.key} is staged with {len(rows)} of {meta[0]} chunks")
+            if meta[1] != g.plan_hash or chunks_hash((s, e, t) for s, e, t, _, _ in rows) != g.plan_hash:
+                counts["staged_mismatch"] += 1
+                continue
             chunks = [Chunk(source_type="transcript", source_path=source, start_line=s, end_line=e,
                             text=t, metadata=json.loads(m)) for s, e, t, m, _ in rows]
             batch.append((g.old, chunks, [_blob_to_vec(v) for *_, v in rows]))
@@ -323,11 +419,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--snapshot", type=Path, help="with --apply: a new file for the store's copy")
     ap.add_argument("--batch", type=int, default=256)
     a = ap.parse_args(argv)
+    if not a.db.is_file():
+        ap.error(f"{a.db} is not a file")
     if a.apply and not a.snapshot:
         ap.error("--apply needs --snapshot <new file>: the store is copied before anything changes")
     if a.apply and a.snapshot.exists():
         ap.error(f"{a.snapshot} exists; name a new file")
     staging = a.staging or a.db.with_name(a.db.name + ".restrip-177")
+
+    if a.dry_run:  # read-only: a dry run never writes, or creates, a database
+        conn = sqlite3.connect(f"file:{a.db}?mode=ro", uri=True)
+        print(f"planning ({a.db}, read-only)")
+        report(conn, plan(conn, a.source))
+        conn.close()
+        return 0
 
     store = VectorStore(a.db)
     conn = store._conn_or_init()
@@ -335,8 +440,6 @@ def main(argv: list[str] | None = None) -> int:
     print(f"planning ({a.db})")
     groups = plan(conn, a.source)
     report(conn, groups)
-    if a.dry_run:
-        return 0
 
     from embedder import Embedder
     print(f"embedding into {staging}")
@@ -344,7 +447,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"snapshot to {a.snapshot}")
     snapshot(store, a.snapshot)
     counts = swap(store, groups, staging)
-    print(f"  swapped groups: {counts['swapped']}; left alone (changed since read): {counts['stale']}")
+    print(f"  swapped groups: {counts['swapped']}; left alone (changed since read): {counts['stale']}; "
+          f"left alone (staged chunks not the planned ones): {counts['staged_mismatch']}")
     print(f"  transcript chunks now: {store.count('transcript')}")
     return 0
 

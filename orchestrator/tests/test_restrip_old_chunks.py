@@ -241,7 +241,7 @@ def test_a_failed_embed_swaps_nothing_and_a_rerun_resumes(tmp_path):
     only_first = {restrip._stored_form(c)[2] for c in ok[0].new} - {
         restrip._stored_form(c)[2] for g in ok[1:] for c in g.new}
     assert only_first and not only_first & set(good.texts)  # the staged group isn't embedded again
-    assert restrip.swap(store, groups, staging) == {"swapped": len(ok), "stale": 0}
+    assert restrip.swap(store, groups, staging) == {"swapped": len(ok), "stale": 0, "staged_mismatch": 0}
     for g in ok:
         assert rows_in(db, g.start, g.end) == expected(src, g.start, g.end)
 
@@ -257,7 +257,7 @@ def test_a_group_changed_after_it_was_read_is_left_alone(tmp_path):
     conn.execute("UPDATE chunks SET chunk_id = 'changed-by-another-pass' WHERE rowid = ?", (changed.rowid,))
     conn.commit()
     before = rows_in(db, ok[0].start, ok[0].end)
-    assert restrip.swap(store, groups, staging) == {"swapped": len(ok) - 1, "stale": 1}
+    assert restrip.swap(store, groups, staging) == {"swapped": len(ok) - 1, "stale": 1, "staged_mismatch": 0}
     assert rows_in(db, ok[0].start, ok[0].end) == before
     for g in ok[1:]:
         assert rows_in(db, g.start, g.end) == expected(src, g.start, g.end)
@@ -307,3 +307,249 @@ def test_the_measure_pattern_matches_the_re_measures():
     assert restrip.notice_dominated(notice(1))
     assert not restrip.notice_dominated("[user]: " + "a person's words " * 20 + notice(1)[:40])
     assert restrip.notice_dominated("<system-reminder>" + "x" * 50)  # unclosed: runs to the end
+
+
+# ---------------------------------------------------------------------------
+# Round 1 review (#178): the turn guard, a peer split across chunks, interrupts, staging
+# integrity, vector reuse, read-only dry runs, and the failure guards one by one.
+# ---------------------------------------------------------------------------
+
+PEER_BODY = "\n".join(f"peer line {i:03d} reports the gate status in detail" for i in range(70))
+LONG_PEER = f'<cross-session-message from="bridge:session_01Y">\n{PEER_BODY}\n</cross-session-message>'
+
+
+def peer_split_transcript(src: Path) -> list[dict]:
+    """A user turn holding a notice and a peer message long enough to be split across chunks."""
+    return [
+        user("A plain question about the gate."),
+        assistant("A plain answer."),
+        user(notice(3, size=150) + "\n" + LONG_PEER),
+        assistant("Thanks for the update."),
+        user("Another plain message from a person." * 40),
+        assistant("The last reply."),
+    ]
+
+
+def build_with(tmp_path: Path, make):
+    src = tmp_path / "transcripts" / "s.jsonl"
+    src.parent.mkdir(exist_ok=True)
+    return build(tmp_path, make(src))
+
+
+def test_a_peer_message_split_across_chunks_is_swapped_intact(tmp_path, monkeypatch):
+    src, db, store = build_with(tmp_path, peer_split_transcript)
+    groups = restrip.plan(store._conn_or_init())
+    g = next(g for g in groups if g.start <= 3 <= g.end)
+    assert not g.skip and len([r for r in g.rows if r.start <= 3 <= r.end]) >= 2  # split over chunks
+    store.close()
+    run_apply(tmp_path, db, monkeypatch)
+    text = "\n".join(r[5] for r in dump(db))
+    for i in range(70):
+        assert text.count(f"peer line {i:03d} reports") == 1
+    assert "status line status line" not in text  # the notice itself went
+
+
+def test_a_group_whose_strip_would_drop_a_peer_message_is_left_alone(tmp_path, monkeypatch):
+    src, db, store = build(tmp_path)
+    real = indexer._strip_harness_text
+    monkeypatch.setattr(indexer, "_strip_harness_text",
+                        lambda c: real(c).replace(PEER, ""))  # a stripping bug that loses the peer
+    groups = restrip.plan(store._conn_or_init())
+    g = next(g for g in groups if any("cross-session-message" in r.text for r in g.rows))
+    assert g.skip == restrip.SKIP_PEER
+    assert restrip.report(store._conn_or_init(), groups, out=open("/dev/null", "w"))["skipped"][restrip.SKIP_PEER] == 1
+
+
+def test_a_group_whose_strip_would_change_an_assistant_turn_is_left_alone(tmp_path, monkeypatch):
+    src, db, store = build(tmp_path)
+    real = indexer._extract_turn
+
+    def changed(obj, line_num, strip_harness=True):
+        t = real(obj, line_num, strip_harness=strip_harness)
+        if t and strip_harness and t["role"] == "assistant":
+            t = {**t, "content": t["content"] + " (changed)"}
+        return t
+    monkeypatch.setattr(indexer, "_extract_turn", changed)
+    groups = restrip.plan(store._conn_or_init())
+    assert any(g.skip == restrip.SKIP_ASSISTANT for g in groups)
+    assert not any(not g.skip for g in groups if any(
+        json.loads(l)["type"] == "assistant" for l in src.read_text().split("\n")[g.start - 1:g.end] if l))
+
+
+def test_a_group_with_nothing_to_strip_is_left_alone(tmp_path, monkeypatch):
+    def unclosed(src):
+        return [user("A question."), assistant("An answer."),
+                user("<system-reminder>" + "typed by a person, never closed " * 60),
+                assistant("Reply."), user("A person again." * 60), assistant("End.")]
+    src, db, store = build_with(tmp_path, unclosed)
+    groups = restrip.plan(store._conn_or_init())
+    g = next(g for g in groups if g.start <= 3 <= g.end)
+    assert g.skip == restrip.SKIP_UNCHANGED
+    before = dump(db)
+    store.close()
+    run_apply(tmp_path, db, monkeypatch)
+    assert dump(db) == before
+
+
+def test_the_last_group_spanning_several_lines_is_left_alone(tmp_path):
+    def tail_split(src):
+        return transcript(src)[:-1] + [assistant(long_turn(src)), user(notice(9, size=40))]
+    src, db, store = build_with(tmp_path, tail_split)
+    last = store.max_end_line_for_source(str(src))
+    tail = [g for g in restrip.plan(store._conn_or_init()) if g.end == last]
+    assert len(tail) == 1 and tail[0].start < last and tail[0].skip == restrip.SKIP_TAIL
+
+
+def test_ctrl_c_mid_swap_leaves_the_store_unchanged_and_a_rerun_completes(tmp_path, monkeypatch):
+    src, db, store = build(tmp_path)
+    groups = restrip.plan(store._conn_or_init())
+    staging = tmp_path / "staging.db"
+    restrip.embed_into_staging(store, FakeEmbedder(), groups, staging)
+    before = dump(db)
+    real = VectorStore._insert
+    calls = {"n": 0}
+
+    def interrupted(conn, chunk, vec, now):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise KeyboardInterrupt
+        return real(conn, chunk, vec, now)
+    monkeypatch.setattr(VectorStore, "_insert", staticmethod(interrupted))
+    with pytest.raises(KeyboardInterrupt):
+        restrip.swap(store, groups, staging)
+    assert not store._conn_or_init().in_transaction
+    assert dump(db) == before
+    monkeypatch.setattr(VectorStore, "_insert", staticmethod(real))
+    ok = [g for g in groups if not g.skip]
+    assert restrip.swap(store, groups, staging)["swapped"] == len(ok)
+
+
+def test_replace_groups_refuses_an_open_transaction(tmp_path):
+    src, db, store = build(tmp_path)
+    conn = store._conn_or_init()
+    conn.execute("UPDATE chunks SET last_seen_at = last_seen_at")  # opens an implicit transaction
+    assert conn.in_transaction
+    with pytest.raises(RuntimeError):
+        store.replace_groups([])
+    conn.rollback()
+
+
+def test_replace_groups_takes_the_write_lock_first(tmp_path):
+    src, db, store = build(tmp_path)
+    groups = restrip.plan(store._conn_or_init())
+    g = next(g for g in groups if not g.skip)
+    seen: list[str] = []
+    store._conn_or_init().set_trace_callback(seen.append)
+    store.replace_groups([(g.old, g.new, [vec(c.text) for c in g.new])])
+    store._conn_or_init().set_trace_callback(None)
+    assert seen[0] == "BEGIN IMMEDIATE"
+
+
+def test_tampered_staged_text_is_not_swapped(tmp_path):
+    src, db, store = build(tmp_path)
+    groups = restrip.plan(store._conn_or_init())
+    ok = [g for g in groups if not g.skip]
+    staging = tmp_path / "staging.db"
+    restrip.embed_into_staging(store, FakeEmbedder(), groups, staging)
+    st = sqlite3.connect(staging)
+    st.execute("UPDATE staged_chunk SET text = text || ' XTAMPERX' WHERE key = ? AND idx = 0", (ok[0].key,))
+    st.commit()
+    st.close()
+    before = rows_in(db, ok[0].start, ok[0].end)
+    counts = restrip.swap(store, groups, staging)
+    assert counts == {"swapped": len(ok) - 1, "stale": 0, "staged_mismatch": 1}
+    assert rows_in(db, ok[0].start, ok[0].end) == before
+    assert "XTAMPERX" not in "\n".join(r[5] for r in dump(db))
+
+
+def test_a_missing_staged_chunk_stops_the_swap(tmp_path):
+    src, db, store = build(tmp_path)
+    groups = restrip.plan(store._conn_or_init())
+    ok = [g for g in groups if not g.skip]
+    staging = tmp_path / "staging.db"
+    restrip.embed_into_staging(store, FakeEmbedder(), groups, staging)
+    st = sqlite3.connect(staging)
+    st.execute("DELETE FROM staged_chunk WHERE key = ? AND idx = 0", (ok[0].key,))
+    st.commit()
+    st.close()
+    before = dump(db)
+    with pytest.raises(RuntimeError):
+        restrip.swap(store, groups, staging)
+    assert dump(db) == before
+
+
+def test_a_reused_vector_is_the_matching_rows_own(tmp_path):
+    src, db, store = build(tmp_path)
+    g = next(g for g in restrip.plan(store._conn_or_init()) if not g.skip and g.reuse)
+    i, rowid = next(iter(g.reuse.items()))
+    row = next(r for r in g.rows if r.rowid == rowid)
+    assert (row.start, row.end, row.text) == restrip._stored_form(g.new[i])
+    fake = FakeEmbedder()
+    staging = tmp_path / "staging.db"
+    restrip.embed_into_staging(store, fake, [g], staging)
+    staged = sqlite3.connect(staging).execute(
+        "SELECT vec FROM staged_chunk WHERE key = ? AND idx = ?", (g.key, i)).fetchone()[0]
+    own = store._conn_or_init().execute("SELECT embedding FROM vec_chunks WHERE rowid = ?", (rowid,)).fetchone()[0]
+    assert staged == own and row.text not in fake.texts
+
+
+def test_a_row_waiting_on_a_rescrub_is_embedded_fresh(tmp_path):
+    src, db, store = build(tmp_path)
+    conn = store._conn_or_init()
+    g = next(g for g in restrip.plan(conn) if not g.skip and g.reuse)
+    rowid = next(iter(g.reuse.values()))
+    conn.execute("CREATE TABLE _rescrub_pending (rowid INTEGER PRIMARY KEY)")
+    conn.execute("INSERT INTO _rescrub_pending(rowid) VALUES (?)", (rowid,))
+    conn.commit()
+    again = next(x for x in restrip.plan(conn) if x.key == g.key)
+    assert rowid not in again.reuse.values()
+
+
+@pytest.mark.parametrize("fault", ["zero_vector", "failed_count", "short_batch"])
+def test_each_embed_failure_guard_stops_the_run_on_its_own(tmp_path, fault):
+    src, db, store = build(tmp_path)
+    groups = restrip.plan(store._conn_or_init())
+
+    class Faulty(FakeEmbedder):
+        def embed_batch(self, texts):
+            vecs = super().embed_batch(texts)
+            if fault == "zero_vector":
+                vecs[0] = [0.0] * EMBEDDING_DIMS
+            elif fault == "failed_count":
+                self.stats["failed"] += 1
+            else:
+                vecs = vecs[:-1]
+            return vecs
+    before = dump(db)
+    with pytest.raises(restrip.EmbedFailed):
+        restrip.embed_into_staging(store, Faulty(), groups, tmp_path / "staging.db")
+    assert dump(db) == before
+
+
+def test_a_dry_run_opens_the_store_read_only(tmp_path):
+    missing = tmp_path / "typo.db"
+    with pytest.raises(SystemExit):
+        restrip.main(["--dry-run", "--db", str(missing)])
+    assert not missing.exists()
+    src, db, store = build(tmp_path)
+    store.close()
+    db.chmod(0o444)
+    try:
+        assert restrip.main(["--dry-run", "--db", str(db)]) == 0
+    finally:
+        db.chmod(0o644)
+
+
+def test_the_dry_run_lists_every_group_it_leaves_alone(tmp_path, capsys):
+    src, db, store = build(tmp_path)
+    conn = store._conn_or_init()
+    for g in restrip.plan(conn)[:3]:
+        conn.execute("UPDATE chunks SET text = text || ' [older]' WHERE rowid = ?", (g.rows[0].rowid,))
+    conn.commit()
+    groups = restrip.plan(conn)
+    restrip.report(conn, groups)
+    shown = capsys.readouterr().out
+    left = [g for g in groups if g.skip]
+    assert len(left) >= 3
+    for g in left:
+        assert f"{g.source} lines {g.start}-{g.end}" in shown

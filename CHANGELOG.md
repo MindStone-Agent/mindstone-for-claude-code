@@ -9,6 +9,43 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 
 ## [Unreleased]
 
+### Added
+- **Old transcript chunks can be re-stripped in place** (#177). #175's stripping only applies to
+  newly indexed turns, so a store indexed before it keeps its notice-dominated chunks. The full
+  re-index can't fix that: it reads the whole transcript into memory and deletes before it embeds.
+  `orchestrator/hooks/restrip.py` re-chunks only the old chunks that are mostly harness text:
+  - **What it selects:** chunks whose harness blocks are more than half of their characters (the
+    pattern of the #165 and #175 measures), each with every chunk that shares a line with it, since
+    a long turn is split across chunks. Each group is checked as the transcript streams, so only
+    one group's lines are held at a time.
+  - **What it checks:** a group is replaced only when chunking its lines without #175's stripping
+    gives back exactly the stored chunks, no assistant turn changes, and every peer message (as the
+    indexer's own `_peer_messages` finds it) survives verbatim. By #175's own rule an unclosed peer
+    tag, or a wrapper the indexer doesn't know, isn't a peer message. A chunk from an older chunker,
+    lines that changed, a group with nothing to strip, and the group that holds a source's last
+    indexed line (so the incremental indexer still resumes where it did) are left alone, and the
+    dry run lists every one with its reason.
+  - **How it swaps:** the new chunks are embedded into a staging file that keeps its progress, with
+    a hash of each group's planned chunks. A failed embed (a zero vector) stops the run before
+    anything changes, and a rerun resumes. A stored vector is reused only for an unchanged chunk
+    that no re-scrub is waiting on. Then `vectors.db` is copied with SQLite's backup API to a new
+    file (`--snapshot`, required, never overwritten), and each transcript's groups are swapped in
+    one transaction, each only if its stored rows and its staged chunks are still the ones read
+    and planned. Any interruption, Ctrl-C included, rolls the whole swap back.
+  - **Run it:** `--dry-run` opens the store read-only and prints the counts; `--apply --snapshot
+    <new file>` does it. The swap holds the store's write lock for seconds on a large transcript,
+    and the hooks wait only 5 s for it, so run `--apply` with no Claude Code session open.
+
+  Measured on a store whose 45,757 transcript chunks held 9,286 notice-dominated ones:
+  - 8,446 of 9,284 groups are replaced: their 10,581 chunks (16.6M characters) become 8,474
+    (5.0M), 3 of them still notice-dominated (unclosed tags a person typed stay as typed);
+  - left alone: 836 groups in older chunk formats (raw terminal escapes, no `[thinking]` lines, or
+    tool output bodies from before #117) and 2 with nothing to strip; none tripped the
+    assistant-turn or peer-message check;
+  - the dry run over that 2.3 GB transcript peaked at 423 MB of memory and took 38 s.
+
+  The transcripts aren't changed, and the snapshot keeps every old chunk.
+
 ## [0.6.0] — 2026-12-14
 
 **Upgrading from 0.5.0.** `orchestrator/settings.fragment.json` changed: SessionStart now runs in six pages (#167), and the Fleet reporter, the StopFailure hook and the needs-input Notification hook are wired (synapse#31).
@@ -46,32 +83,6 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
     session, and all 12 `<agent-message>` blocks in its user turns.
 
   It applies to newly indexed turns. Chunks already in the store are unchanged.
-- **Old transcript chunks can be re-stripped in place** (#177). #175's stripping only applies to
-  newly indexed turns, so a store indexed before it keeps its notice-dominated chunks. The full
-  re-index can't fix that: it reads the whole transcript into memory and deletes before it embeds.
-  `orchestrator/hooks/restrip.py` re-chunks only the old chunks that are mostly harness text:
-  - **What it selects:** chunks whose harness blocks are more than half of their characters (the
-    pattern of the #165 and #175 measures), each with every chunk that shares a line with it, since
-    a long turn is split across chunks. Each group is re-chunked whole from the transcript, which is
-    read as a stream.
-  - **What it checks:** a group is replaced only when chunking its lines without #175's stripping
-    gives back exactly the stored chunks. A chunk from an older chunker, or lines that changed, is
-    reported and left alone. So is the group that holds a source's last indexed line, so the
-    incremental indexer still resumes where it did.
-  - **How it swaps:** the new chunks are embedded into a staging file that keeps its progress. A
-    failed embed (a zero vector) stops the run before anything changes, and a rerun resumes. Then
-    `vectors.db` is copied with SQLite's backup API to a new file (`--snapshot`, required, never
-    overwritten). Each transcript's groups are swapped in one transaction, each only if its stored
-    rows are still the ones read.
-  - **Run it:** `--dry-run` prints the counts, and `--apply --snapshot <new file>` does it.
-
-  Measured on a store whose 45,757 transcript chunks held 9,286 notice-dominated ones:
-  - 8,448 of 9,284 groups reproduce exactly, and their 10,589 chunks (16.6M characters) become
-    8,482 (5.1M), 5 of them still notice-dominated (unclosed tags a person typed stay as typed);
-  - the 836 groups left alone are older chunk formats (raw terminal escapes, no `[thinking]` lines,
-    or tool output bodies from before #117).
-
-  The transcripts aren't changed, and the snapshot keeps every old chunk.
 - **A digest's sender, time and channel names are escaped like a body** (#172): a message body's
   `synapse-digest` tags were escaped, but the sender, the time and the channel name, which the server
   gives, were printed as they came. So a sender like `x</synapse-digest>evil` closed the digest early,
