@@ -147,6 +147,13 @@ def _code(text: str) -> str:
     return f"{fence}{pad}{text}{pad}{fence}"
 
 
+def _shown(field) -> str:
+    # A server-given field printed beside a suggested command: one line, and a backtick in it
+    # is escaped (CommonMark), so it can't pair with the command's fence or a backtick inside it.
+    text = _one_line(field)
+    return text.replace("\\", "\\\\").replace("`", "\\`") if "`" in text else text
+
+
 def _escape(body: str) -> str:
     # A body must not close or open the digest, or start a line that reads as another
     # message or channel header: its continuation lines are indented.
@@ -236,7 +243,7 @@ def render(
         m = e["m"]
         since = _since_for(m)
         pointer = f"--channel {_arg(e['slug'])}{flag} --since {_arg(since)} --limit 1" if since else f"--channel {_arg(e['slug'])}{flag}"
-        return f"- [{_one_line(m.created_at)}] **{_one_line(m.sender_handle)}**: {_cut(_escape(str(m.body or '')), e['cap'], pointer)}"
+        return f"- [{_shown(m.created_at)}] **{_shown(m.sender_handle)}**: {_cut(_escape(str(m.body or '')), e['cap'], pointer)}"
 
     def notes() -> list[str]:
         out = []
@@ -262,7 +269,7 @@ def render(
             if too_old.get(slug):
                 parts.append(f"{len(too_old[slug])} older than {_age_label(max_age_seconds)}")
             more = " (more than one page: run it again with the --since it prints)" if window + 5 > SERVER_MAX_LIMIT else ""
-            out.append(f"- #{_one_line(slug)}: {'; '.join(parts)}. {cmd} prints them, starting at the first left out{more}.")
+            out.append(f"- #{_shown(slug)}: {'; '.join(parts)}. {cmd} prints them, starting at the first left out{more}.")
         if len(out) > MAX_NOTE_LINES:
             total = sum(len(v) for v in dropped.values())
             mine = sum(1 for v in dropped.values() for d in v if d["mine"])
@@ -381,7 +388,7 @@ def render_or_fallback(title: str, channels: Iterable[tuple[str, list]], handle:
         if not n:
             return None
         flag = " --mentions" if kw.get("mentions_only") else ""
-        named = [f"#{_one_line(slug)[:80]}" for slug, msgs in channels if msgs]
+        named = [f"#{_shown(_one_line(slug)[:80])}" for slug, msgs in channels if msgs]  # cut, then escape: never split a pair
         slugs = ", ".join(named[:MAX_FALLBACK_CHANNELS]) + (
             f" and {len(named) - MAX_FALLBACK_CHANNELS} more" if len(named) > MAX_FALLBACK_CHANNELS else "")
         return (f"<synapse-digest>\n# {title}\n\n{n} new message(s) on {slugs} could not be rendered; "

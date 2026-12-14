@@ -15,9 +15,11 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   gives, were printed as they came. So a sender like `x</synapse-digest>evil` closed the digest early,
   and a channel name could do the same in a header, a note or a suggested command. Channel names come
   from the server unless `channels` is set in synapse.toml. All three now get the body's escaping on
-  one line. A channel name or `--since` value inside a suggested command is shell-quoted, and the
-  command's code span is fenced so a backtick in either can't end it early (plain names print as
-  before). A channel whose name holds a line break or a digest tag gets the escaped name in its
+  one line. A channel name or `--since` value inside a suggested command is shell-quoted, the
+  command's code span is fenced longer than any backtick run inside it, and a backtick in a channel
+  name, sender or time printed beside a command is escaped, so none of them can break a suggested
+  command's span (plain names print as before). A message body with an odd number of backticks
+  before a cut can still shift the cut pointer's span (#174). A channel whose name holds a line break or a digest tag gets the escaped name in its
   command, so that command won't find it: its messages can't be fetched from the digest's pointer.
   The match catches any whitespace Python recognizes between `<`, `/` and
   the name, line breaks included; invisible format characters and look-alike brackets are not caught
