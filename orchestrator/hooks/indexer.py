@@ -316,6 +316,117 @@ def chunk_transcript(jsonl_text: str, source_path: str, start_line_offset: int =
 
 _BASH_OUTPUT = re.compile(r"<(bash-stdout|bash-stderr|local-command-stdout)>[\s\S]*?</\1>")
 
+# Harness text in a user turn (#175): background-task notices, system reminders, slash-command
+# wrappers and hook output arrive as user turns but are the harness speaking; on Hearth's store
+# they dominated 20% of transcript chunks. Each closed block is indexed as one marker line: a
+# notice keeps its summary, a command its name and arguments. An unclosed tag stays as typed, a
+# peer session's message is never changed, and neither is an assistant turn, so text that only
+# mentions these tags keeps its words. Blocks are found with str.find, not regexes: once a closing
+# tag is missing after an opening one, no later opening one has it either, so the scan stops
+# there, and a turn full of unclosed tags costs one pass, not one pass per tag.
+_MARKER_CAP = 160
+_PEER_OPEN, _PEER_CLOSE = "<cross-session-message", "</cross-session-message>"
+_COMMAND_TAG = re.compile(r"<(command-message|command-name|command-args)>")
+_COMMAND_GAP = re.compile(r"[ \t]*\n?")
+
+
+def _one_line(text: str, cap: int = _MARKER_CAP) -> str:
+    s = " ".join(text.split())
+    return s if len(s) <= cap else s[: cap - 1] + "…"
+
+
+def _blocks(text: str, opener: str, close: str):
+    """(start, body start, body end, end) of each `opener` up to the first `close` after it."""
+    pos = 0
+    while (i := text.find(opener, pos)) >= 0:
+        j = text.find(close, i + len(opener))
+        if j < 0:
+            return
+        yield i, i + len(opener), j, j + len(close)
+        pos = j + len(close)
+
+
+def _sub_blocks(text: str, tag: str, repl) -> str:
+    out, pos = [], 0
+    for start, b0, b1, end in _blocks(text, f"<{tag}>", f"</{tag}>"):
+        out += [text[pos:start], repl(text[b0:b1])]
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _notice_marker(body: str) -> str:
+    summary = next(_blocks(body, "<summary>", "</summary>"), None)
+    words = _one_line(body[summary[1]:summary[2]]) if summary else ""
+    return f"[task notice: {words}]" if words else "[task notice]"
+
+
+def _strip_commands(text: str) -> str:
+    """A run of command-message/-name/-args blocks becomes [command: <name> <args>]."""
+    out, pos, scan, unclosed = [], 0, 0, set()
+    while (i := text.find("<command-", scan)) >= 0:
+        j, words, found = i, [], False
+        while (m := _COMMAND_TAG.match(text, j)) and m.group(1) not in unclosed:
+            tag = m.group(1)
+            k = text.find(f"</{tag}>", m.end())
+            if k < 0:
+                unclosed.add(tag)
+                break
+            if tag != "command-message":
+                words.append(text[m.end():k])
+            j = _COMMAND_GAP.match(text, k + len(tag) + 3).end()
+            found = True
+        if not found:
+            scan = i + 1
+            continue
+        line = _one_line(" ".join(words))
+        out += [text[pos:i], f"[command: {line}]\n" if line else "[command]\n"]
+        pos = scan = j
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _strip_segment(text: str) -> str:
+    text = _sub_blocks(text, "task-notification", _notice_marker)
+    text = _sub_blocks(text, "system-reminder", lambda _: "[system reminder]")
+    text = _sub_blocks(text, "user-prompt-submit-hook", lambda _: "[hook output]")
+    return _strip_commands(text)
+
+
+def _peer_messages(text: str):
+    """(start, end) of each <cross-session-message ...>...</cross-session-message>."""
+    pos = 0
+    while (i := text.find(_PEER_OPEN, pos)) >= 0:
+        after = text[i + len(_PEER_OPEN): i + len(_PEER_OPEN) + 1]
+        if after not in (">", " ", "\t", "\n", "\r"):
+            pos = i + 1
+            continue
+        j = text.find(_PEER_CLOSE, i + len(_PEER_OPEN))
+        if j < 0:
+            return
+        yield i, j + len(_PEER_CLOSE)
+        pos = j + len(_PEER_CLOSE)
+
+
+def _strip_harness_text(content: str) -> str:
+    """A user turn's harness blocks as marker lines; peer messages inside it as they came."""
+    out, pos = [], 0
+    for start, end in _peer_messages(content):
+        out += [_strip_segment(content[pos:start]), content[start:end]]
+        pos = end
+    out.append(_strip_segment(content[pos:]))
+    return "".join(out)
+
+
+def _meta_text(content: str) -> str:
+    """An isMeta user line is the harness (an expanded skill, a re-invocation note), except a
+    peer session's message, which arrives the same way: keep the message, else one marker line."""
+    peers = [content[a:b] for a, b in _peer_messages(content)]
+    if peers:
+        return "\n".join(peers)
+    first = next((ln for ln in content.splitlines() if ln.strip()), "")
+    return f"[harness text: {_one_line(first, 80)}]" if first else ""
+
 
 def _extract_turn(obj: dict, line_num: int) -> dict | None:
     """Flatten a Claude Code transcript line into {role, content, line_num}."""
@@ -363,6 +474,8 @@ def _extract_turn(obj: dict, line_num: int) -> dict | None:
         return None
 
     content = "\n".join(p for p in content_parts if p).strip()
+    if role == "user":  # harness text arrives as user turns (#175)
+        content = _meta_text(content) if obj.get("isMeta") else _strip_harness_text(content)
     # Bash-mode output pasted into a user turn is tool output too: keep a
     # marker, never the body (MS4CC#117).
     content = _BASH_OUTPUT.sub(r"<\1>[output omitted]</\1>", content).strip()
