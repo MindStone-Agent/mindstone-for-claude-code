@@ -10,6 +10,13 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 ## [Unreleased]
 
 ### Fixed
+- **`synapse check` and `synapse await` mark a message's extra lines** (#128): both printed a body as
+  raw text, so a body holding a line break and something shaped like a message line (`@ 12:00:00
+  clint: ...`), a match header or the command's own `(more: ...)` line read as one, and a watch
+  script grepping for a sender woke on it. Every line of a body after its first now starts with
+  `    | `, and for `await` its first line too (it follows the match header). Every character a
+  reader may take as a line break counts, the same set the digest uses (#166). One-line bodies print
+  as before. The digests were already safe since #166.
 - **Every memory's name is listed before any narrative body** (#169, fixes #168): with the paged
   budget (#167), the index's 40% share could cost less than the names alone, so a session on a large
   store hid some memory names while the room left went to narrative bodies (on one synthetic

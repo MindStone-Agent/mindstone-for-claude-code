@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -81,6 +82,18 @@ def _fmt_time(iso: str) -> str:
         return ts.astimezone().strftime("%H:%M:%S")
     except ValueError:
         return iso
+
+
+# Every character a reader may take as a line break: the digest's set (hooks/synapse_digest.py).
+_BREAKS = re.compile("\r\n|[\r\n\v\f\x85\u2028\u2029]")
+_BODY_LINE = "    | "
+
+
+def _body_lines(body: str) -> str:
+    """A body with its continuation lines marked, so no line of it reads as another
+    message, a match header or this command's own output (#128). A reader or a script
+    can then trust any line that doesn't start with the marker."""
+    return _BREAKS.sub("\n", body).replace("\n", "\n" + _BODY_LINE)
 
 
 # --- subcommands ---------------------------------------------------
@@ -541,7 +554,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     for m in (page.messages if since else reversed(page.messages)):
         ts = _fmt_time(m.created_at)
         prefix = "@" if cfg.handle in m.mentioned_handles else " "
-        print(f"{prefix} {ts} {m.sender_handle:>12s}: {m.body}")
+        print(f"{prefix} {ts} {m.sender_handle:>12s}: {_body_lines(str(m.body or ''))}")
     if since and getattr(page, "next_cursor", None):
         print(f"(more: run again with --since {page.next_cursor})")
     return 0
@@ -682,7 +695,8 @@ def cmd_await(args: argparse.Namespace) -> int:
         preview = msg.body if args.full else msg.body[:500]
         if not args.full and len(msg.body) > 500:
             preview += f"… ({len(msg.body)} chars total — use --full for entire body)"
-        print(preview)
+        # Every line of the body is marked: its first line follows the match header.
+        print(_BODY_LINE + _body_lines(preview))
     return 0
 
 
