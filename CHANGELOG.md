@@ -36,6 +36,32 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
     session, and all 12 `<agent-message>` blocks in its user turns.
 
   It applies to newly indexed turns. Chunks already in the store are unchanged.
+- **Old transcript chunks can be re-stripped in place** (#177). #175's stripping only applies to
+  newly indexed turns, so a store indexed before it keeps its notice-dominated chunks. The full
+  re-index can't fix that: it reads the whole transcript into memory and deletes before it embeds.
+  `orchestrator/hooks/restrip.py` re-chunks only the old chunks that are mostly harness text:
+  - **What it selects:** chunks whose harness blocks are more than half of their characters (the
+    pattern of the #165 and #175 measures), each with every chunk that shares a line with it, since
+    a long turn is split across chunks. Each group is re-chunked whole from the transcript, which is
+    read as a stream.
+  - **What it checks:** a group is replaced only when chunking its lines without #175's stripping
+    gives back exactly the stored chunks. A chunk from an older chunker, or lines that changed, is
+    reported and left alone. So is the group that holds a source's last indexed line, so the
+    incremental indexer still resumes where it did.
+  - **How it swaps:** the new chunks are embedded into a staging file that keeps its progress. A
+    failed embed (a zero vector) stops the run before anything changes, and a rerun resumes. Then
+    `vectors.db` is copied with SQLite's backup API to a new file (`--snapshot`, required, never
+    overwritten). Each transcript's groups are swapped in one transaction, each only if its stored
+    rows are still the ones read.
+  - **Run it:** `--dry-run` prints the counts, and `--apply --snapshot <new file>` does it.
+
+  Measured on a store whose 45,757 transcript chunks held 9,286 notice-dominated ones:
+  - 8,448 of 9,284 groups reproduce exactly, and their 10,589 chunks (16.6M characters) become
+    8,482 (5.1M), 5 of them still notice-dominated (unclosed tags a person typed stay as typed);
+  - the 836 groups left alone are older chunk formats (raw terminal escapes, no `[thinking]` lines,
+    or tool output bodies from before #117).
+
+  The transcripts aren't changed, and the snapshot keeps every old chunk.
 - **A digest's sender, time and channel names are escaped like a body** (#172): a message body's
   `synapse-digest` tags were escaped, but the sender, the time and the channel name, which the server
   gives, were printed as they came. So a sender like `x</synapse-digest>evil` closed the digest early,

@@ -1,0 +1,309 @@
+"""#177: the re-strip replaces transcript chunks indexed before #176 that are mostly harness
+text with what today's chunker makes from the same lines, and nothing else.
+
+The store is built the pre-#176 way (strip_harness=False), as the old chunks were.
+Needs sqlite_vec (the store's extension); skipped where it isn't installed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import sys
+from collections import Counter
+from pathlib import Path
+
+import pytest
+
+HOOKS = Path(__file__).resolve().parents[1] / "hooks"
+sys.path.insert(0, str(HOOKS))
+pytest.importorskip("sqlite_vec")
+
+import embedder  # noqa: E402
+import indexer  # noqa: E402
+import restrip  # noqa: E402
+from vectorstore import EMBEDDING_DIMS, VectorStore, _vec_to_blob  # noqa: E402
+
+
+def vec(text: str) -> list[float]:
+    d = hashlib.sha256(text.encode()).digest()
+    return [((b % 251) + 1) / 252.0 for b in (d * (EMBEDDING_DIMS // len(d) + 1))][:EMBEDDING_DIMS]
+
+
+class FakeEmbedder:
+    def __init__(self, *a, zero_after: int | None = None, **k):
+        self.stats = {"failed": 0}
+        self.calls = 0
+        self.texts: list[str] = []
+        self.zero_after = zero_after
+
+    def embed_batch(self, texts):
+        self.calls += 1
+        if self.zero_after is not None and self.calls > self.zero_after:
+            self.stats["failed"] += 1
+            return [[0.0] * EMBEDDING_DIMS for _ in texts]
+        self.texts += texts
+        return [vec(t) for t in texts]
+
+
+def notice(n: int, size: int = 120) -> str:
+    return ("<task-notification>\n<task-id>b%d</task-id>\n<output-file>/tmp/tasks/b%d.output</output-file>\n"
+            "<status>completed</status>\n<summary>Background command %d completed</summary>\n%s\n"
+            "</task-notification>") % (n, n, n, "status line " * size)
+
+
+def user(content, **flags) -> dict:
+    return {"type": "user", "message": {"role": "user", "content": content}, **flags}
+
+
+def assistant(text: str) -> dict:
+    return {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}
+
+
+PEER = '<cross-session-message from="bridge:session_01X">\nPeer says the gate is green.\n</cross-session-message>'
+
+
+def long_turn(src: Path) -> str:
+    """A turn the chunker splits in two: a first piece of exactly the piece limit, then a short
+    last piece, which is packed with the next line (so the two chunks share this line)."""
+    body_limit = max(256, indexer.MAX_CHUNK_CHARS - (len(str(src)) + 80))
+    avail = max(128, body_limit - len("[assistant]: "))
+    lines: list[str] = []
+    i = 0
+    while len("\n".join(lines + [f"ZEBRA-{i:03d} keeps the long turn's place"])) <= avail:
+        lines.append(f"ZEBRA-{i:03d} keeps the long turn's place")
+        i += 1
+    lines[-1] += "." * (avail - len("\n".join(lines)))  # the first piece is exactly avail
+    tail = [f"ZEBRA-{j:03d} keeps the long turn's place" for j in range(i, i + 5)]
+    return "\n".join(lines + tail)
+
+
+def transcript(src: Path) -> list[dict]:
+    return [
+        user("A plain question about the gate."),
+        assistant(long_turn(src)),            # split across two chunks
+        user(notice(1, size=40)),             # dominated, in one chunk with the split turn's last piece
+        user("Thanks, that is clear." + " More words from a person." * 60),
+        assistant("Short reply."),
+        user("<system-reminder>\n" + "reminder text " * 140 + "\n</system-reminder>\n" + PEER),
+        assistant("Noted the peer."),
+        user("Another plain message from a person." * 50),
+        assistant("Reply to the plain message."),
+        user("Skill body line one\n" + "skill text " * 150, isMeta=True),
+        assistant("After the skill."),
+        user("A person again." * 60),
+        assistant("Middle reply."),
+        user(notice(2)),                      # dominated, and the last indexed line
+    ]
+
+
+def build(tmp_path: Path, lines: list[dict] | None = None):
+    src = tmp_path / "transcripts" / "s.jsonl"
+    src.parent.mkdir(exist_ok=True)
+    src.write_text("\n".join(json.dumps(o) for o in (lines or transcript(src))) + "\n")
+    db = tmp_path / "vectors.db"
+    store = VectorStore(db)
+    store.init_schema()
+    chunks = indexer.chunk_transcript(src.read_text(), str(src), strip_harness=False)
+    store.upsert(chunks, [vec(c.text) for c in chunks])
+    return src, db, store
+
+
+def dump(db: Path) -> list[tuple]:
+    st = VectorStore(db)
+    conn = st._conn_or_init()
+    rows = conn.execute("SELECT c.rowid, c.chunk_id, c.source_path, c.start_line, c.end_line, c.text, v.embedding "
+                        "FROM chunks c JOIN vec_chunks v ON v.rowid = c.rowid ORDER BY c.rowid").fetchall()
+    st.close()
+    return rows
+
+
+def rows_in(db: Path, s: int, e: int) -> Counter:
+    """Every stored chunk that touches lines s..e, so a leftover old chunk can't hide."""
+    return Counter((r[3], r[4], r[5]) for r in dump(db) if r[3] <= e and r[4] >= s)
+
+
+def expected(src: Path, s: int, e: int) -> Counter:
+    lines = src.read_text().split("\n")[s - 1:e]
+    return Counter(restrip._stored_form(c) for c in
+                   indexer.chunk_transcript("\n".join(lines), str(src), start_line_offset=s - 1))
+
+
+def run_apply(tmp_path, db, monkeypatch, fake=None):
+    fake = fake or FakeEmbedder()
+    monkeypatch.setattr(embedder, "Embedder", lambda *a, **k: fake)
+    snap = tmp_path / "backups" / "vectors.db.pre-177"
+    assert restrip.main(["--apply", "--db", str(db), "--snapshot", str(snap),
+                         "--staging", str(tmp_path / "staging.db")]) == 0
+    return snap, fake
+
+
+def test_the_fixture_has_what_the_tests_need(tmp_path):
+    src, db, store = build(tmp_path)
+    groups = restrip.plan(store._conn_or_init())
+    ok = [g for g in groups if not g.skip]
+    assert len(ok) >= 2 and [g.skip for g in groups if g.skip] == ["holds the last indexed line"]
+    split = next(g for g in ok if g.start <= 3 <= g.end)
+    assert (split.start, split.end, len(split.rows)) == (2, 3, 2)  # the notice shares a chunk with the split turn
+    assert sum(restrip.notice_dominated(r.text) for r in split.rows) == 1
+
+
+def test_a_dry_run_changes_nothing(tmp_path):
+    src, db, store = build(tmp_path)
+    before = dump(db)
+    assert restrip.main(["--dry-run", "--db", str(db)]) == 0
+    assert dump(db) == before
+    assert not (tmp_path / "vectors.db.restrip-177").exists()
+
+
+def test_apply_puts_todays_chunks_in_each_group_and_leaves_the_rest(tmp_path, monkeypatch):
+    src, db, store = build(tmp_path)
+    groups = restrip.plan(store._conn_or_init())
+    ok = [g for g in groups if not g.skip]
+    in_groups = {r.rowid for g in ok for r in g.rows}
+    before = dump(db)
+    last = store.max_end_line_for_source(str(src))
+    store.close()
+
+    snap, _ = run_apply(tmp_path, db, monkeypatch)
+
+    after = dump(db)
+    for g in ok:
+        assert rows_in(db, g.start, g.end) == expected(src, g.start, g.end)
+        assert not any(restrip.notice_dominated(t) for (_, _, t) in rows_in(db, g.start, g.end))
+    kept = [r for r in before if r[0] not in in_groups]
+    assert [r for r in after if r[0] in {k[0] for k in kept}] == kept  # same rowid, id, text, vector
+    assert VectorStore(db).max_end_line_for_source(str(src)) == last
+    for r in after:  # every vector is the one for its own text, through the rowid bridge
+        assert r[6] == _vec_to_blob(vec(r[5]))
+    assert dump(snap) == before  # the snapshot is the store as it was
+
+
+def test_a_split_turn_is_indexed_once(tmp_path, monkeypatch):
+    src, db, store = build(tmp_path)
+    store.close()
+    run_apply(tmp_path, db, monkeypatch)
+    text = "\n".join(r[5] for r in dump(db))
+    tokens = [ln.split()[0] for ln in long_turn(src).split("\n")]
+    assert len(tokens) > 40
+    for t in tokens:
+        assert text.count(t + " ") == 1
+
+
+def test_a_peer_message_and_a_persons_words_survive(tmp_path, monkeypatch):
+    src, db, store = build(tmp_path)
+    store.close()
+    run_apply(tmp_path, db, monkeypatch)
+    text = "\n".join(r[5] for r in dump(db))
+    assert text.count(PEER) == 1
+    assert "[system reminder]" in text and "reminder text reminder" not in text
+    assert "Thanks, that is clear." in text
+
+
+def test_the_group_with_the_last_line_is_left_alone(tmp_path, monkeypatch):
+    src, db, store = build(tmp_path)
+    tail = next(g for g in restrip.plan(store._conn_or_init()) if g.skip)
+    store.close()
+    run_apply(tmp_path, db, monkeypatch)
+    assert rows_in(db, tail.start, tail.end) == Counter((r.start, r.end, r.text) for r in tail.rows)
+
+
+def test_a_chunk_this_chunker_did_not_make_is_left_alone(tmp_path, monkeypatch):
+    src, db, store = build(tmp_path)
+    g = next(g for g in restrip.plan(store._conn_or_init()) if not g.skip)
+    conn = store._conn_or_init()
+    conn.execute("UPDATE chunks SET text = text || ' [an older format]' WHERE rowid = ?", (g.rows[0].rowid,))
+    conn.commit()
+    again = next(x for x in restrip.plan(conn) if x.start == g.start)
+    assert again.skip == "the stored chunks aren't what this chunker made from these lines"
+    before = rows_in(db, g.start, g.end)
+    store.close()
+    run_apply(tmp_path, db, monkeypatch)
+    assert rows_in(db, g.start, g.end) == before
+
+
+def test_a_failed_embed_swaps_nothing_and_a_rerun_resumes(tmp_path):
+    src, db, store = build(tmp_path)
+    groups = restrip.plan(store._conn_or_init())
+    ok = [g for g in groups if not g.skip]
+    before = dump(db)
+    staging = tmp_path / "staging.db"
+    bad = FakeEmbedder(zero_after=1)
+    with pytest.raises(restrip.EmbedFailed):
+        restrip.embed_into_staging(store, bad, groups, staging, batch=1)
+    assert dump(db) == before
+    staged = sqlite3.connect(staging).execute("SELECT COUNT(*) FROM staged_group").fetchone()[0]
+    assert staged == 1
+
+    good = FakeEmbedder()
+    restrip.embed_into_staging(store, good, groups, staging, batch=1)
+    only_first = {restrip._stored_form(c)[2] for c in ok[0].new} - {
+        restrip._stored_form(c)[2] for g in ok[1:] for c in g.new}
+    assert only_first and not only_first & set(good.texts)  # the staged group isn't embedded again
+    assert restrip.swap(store, groups, staging) == {"swapped": len(ok), "stale": 0}
+    for g in ok:
+        assert rows_in(db, g.start, g.end) == expected(src, g.start, g.end)
+
+
+def test_a_group_changed_after_it_was_read_is_left_alone(tmp_path):
+    src, db, store = build(tmp_path)
+    groups = restrip.plan(store._conn_or_init())
+    ok = [g for g in groups if not g.skip]
+    staging = tmp_path / "staging.db"
+    restrip.embed_into_staging(store, FakeEmbedder(), groups, staging)
+    conn = store._conn_or_init()
+    changed = ok[0].rows[0]
+    conn.execute("UPDATE chunks SET chunk_id = 'changed-by-another-pass' WHERE rowid = ?", (changed.rowid,))
+    conn.commit()
+    before = rows_in(db, ok[0].start, ok[0].end)
+    assert restrip.swap(store, groups, staging) == {"swapped": len(ok) - 1, "stale": 1}
+    assert rows_in(db, ok[0].start, ok[0].end) == before
+    for g in ok[1:]:
+        assert rows_in(db, g.start, g.end) == expected(src, g.start, g.end)
+
+
+def test_an_error_mid_swap_rolls_everything_back(tmp_path):
+    src, db, store = build(tmp_path)
+    groups = restrip.plan(store._conn_or_init())
+    ok = [g for g in groups if not g.skip]
+    before = dump(db)
+    batch = [(g.old, g.new, [vec(c.text) for c in g.new]) for g in ok]
+    batch[-1] = (batch[-1][0], batch[-1][1], [[1.0] * 3 for _ in batch[-1][1]])  # wrong size: sqlite-vec raises
+    with pytest.raises(Exception):
+        store.replace_groups(batch)
+    assert dump(db) == before
+
+
+def test_apply_never_overwrites_a_snapshot(tmp_path, monkeypatch):
+    src, db, store = build(tmp_path)
+    store.close()
+    snap = tmp_path / "taken.db"
+    snap.write_text("an earlier snapshot")
+    before = dump(db)
+    monkeypatch.setattr(embedder, "Embedder", FakeEmbedder)
+    with pytest.raises(SystemExit):
+        restrip.main(["--apply", "--db", str(db), "--snapshot", str(snap)])
+    assert snap.read_text() == "an earlier snapshot" and dump(db) == before
+    with pytest.raises(FileExistsError):
+        restrip.snapshot(VectorStore(db), snap)
+
+
+def test_apply_needs_a_snapshot(tmp_path):
+    src, db, store = build(tmp_path)
+    with pytest.raises(SystemExit):
+        restrip.main(["--apply", "--db", str(db)])
+
+
+def test_lines_are_numbered_as_the_indexer_numbers_them(tmp_path):
+    p = tmp_path / "t.jsonl"
+    p.write_bytes(b'{"a": 1}\r\n{"b": 2}\r{"c": 3}\n\n{"d": "\\r"}\n{"e": 5}')
+    want = p.read_text().split("\n")
+    got = restrip.read_line_ranges(p, [(1, 2), (4, 6)])
+    assert got == {(1, 2): want[0:2], (4, 6): want[3:6]}
+
+
+def test_the_measure_pattern_matches_the_re_measures():
+    assert restrip.notice_dominated(notice(1))
+    assert not restrip.notice_dominated("[user]: " + "a person's words " * 20 + notice(1)[:40])
+    assert restrip.notice_dominated("<system-reminder>" + "x" * 50)  # unclosed: runs to the end

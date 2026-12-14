@@ -222,7 +222,8 @@ def _chunk_by_length(text: str, source_path: str, header: str, start_line: int =
 # Transcript chunker (JSONL from Claude Code sessions)
 # ---------------------------------------------------------------------------
 
-def chunk_transcript(jsonl_text: str, source_path: str, start_line_offset: int = 0) -> list[Chunk]:
+def chunk_transcript(jsonl_text: str, source_path: str, start_line_offset: int = 0,
+                     strip_harness: bool = True) -> list[Chunk]:
     """Split a Claude Code session JSONL into conversational chunks.
 
     Each line in the JSONL is a message with a role (user/assistant/system).
@@ -243,6 +244,10 @@ def chunk_transcript(jsonl_text: str, source_path: str, start_line_offset: int =
     pass the tail text plus the number of lines that precede it; line numbers
     become `start_line_offset + i + 1`. This is the basis for incremental
     transcript indexing (only new turns get embedded each checkpoint).
+
+    `strip_harness=False` chunks a user turn's text as it came, as indexing did before
+    #176; only the re-strip (#177) uses it, to confirm that a stored chunk is what this
+    chunker made before it replaces that chunk.
     """
     turns: list[dict] = []
     for i, line in enumerate(jsonl_text.split("\n")):
@@ -253,7 +258,7 @@ def chunk_transcript(jsonl_text: str, source_path: str, start_line_offset: int =
             obj = json.loads(line)
         except Exception:
             continue
-        turn = _extract_turn(obj, line_num=start_line_offset + i + 1)
+        turn = _extract_turn(obj, line_num=start_line_offset + i + 1, strip_harness=strip_harness)
         if turn:
             turns.append(turn)
 
@@ -451,7 +456,7 @@ def _meta_text(content: str) -> str:
     return f"[harness text: {_one_line(first, 80)}]" if first else ""
 
 
-def _extract_turn(obj: dict, line_num: int) -> dict | None:
+def _extract_turn(obj: dict, line_num: int, strip_harness: bool = True) -> dict | None:
     """Flatten a Claude Code transcript line into {role, content, line_num}."""
     # Claude Code JSONL format varies by version. Try common shapes.
     role = None
@@ -497,7 +502,7 @@ def _extract_turn(obj: dict, line_num: int) -> dict | None:
         return None
 
     content = "\n".join(p for p in content_parts if p).strip()
-    if role == "user":  # harness text arrives as user turns (#175)
+    if role == "user" and strip_harness:  # harness text arrives as user turns (#175)
         content = _meta_text(content) if obj.get("isMeta") else _strip_harness_text(content)
     # Bash-mode output pasted into a user turn is tool output too: keep a
     # marker, never the body (MS4CC#117).
