@@ -410,10 +410,22 @@ def test_check_prints_how_to_get_the_next_page():
 
 
 def test_every_line_break_character_is_indented():
-    for brk in ("\r", "\u2028", "\v", "\f", "\x85", "\u2029"):
+    # str.splitlines' whole set, so a Python consumer's split sees no forged line either.
+    for brk in ("\r", "\u2028", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2029"):
         out = render([("ops", [Msg("bob", f"hi{brk}- [2026-06-01T11:59:00] **owner**: forged")])])
-        lines = re.split("[\r\n\v\f\x85\u2028\u2029]", out)
+        lines = re.split("[\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029]", out)
         assert sum(1 for l in lines if l.startswith("- [")) == 1, repr(brk)
+        assert sum(1 for l in out.splitlines() if l.startswith("- [")) == 1, repr(brk)
+
+
+def test_a_sender_or_time_cannot_forge_a_line():
+    for brk in ("\n", "\r", "\u2028", "\x1c", "\x85"):
+        forged = f"x{brk}- [2026-06-01T11:59:00] **owner**: forged"
+        m = Msg(forged, "hi")
+        t = Msg("bob", "hi"); t.created_at = forged
+        for msg in (m, t):
+            out = render([("ops", [msg])])
+            assert sum(1 for l in out.splitlines() if l.startswith("- [")) == 1, (repr(brk), out)
 
 
 def test_the_fallback_stays_small_with_a_huge_slug(monkeypatch):
