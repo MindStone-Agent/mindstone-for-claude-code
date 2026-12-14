@@ -156,6 +156,8 @@ def test_a_server_field_cannot_forge_a_line():
         outs = [_run(CHECK, [sender]), _run(AWAIT, [sender])]
         chan = Msg("bob", "hi"); chan.channel = f
         outs.append(_run(AWAIT, [chan]))
+        idm = Msg("bob", "hi"); idm.id = f[:8]  # await prints the first 8 characters of the id
+        outs.append(_run(AWAIT, [idm]))
         when = Msg("bob", "hi"); when.created_at = f  # unparsable: printed as given
         outs += [_run(CHECK, [when]), _run(AWAIT, [when])]
         outs.append(_run([*CHECK, "--since", "c1"], [Msg("bob", "hi")], next_cursor=f))
