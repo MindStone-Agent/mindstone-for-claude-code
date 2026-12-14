@@ -316,6 +316,140 @@ def chunk_transcript(jsonl_text: str, source_path: str, start_line_offset: int =
 
 _BASH_OUTPUT = re.compile(r"<(bash-stdout|bash-stderr|local-command-stdout)>[\s\S]*?</\1>")
 
+# Harness text in a user turn (#175): background-task notices, system reminders, slash-command
+# wrappers and hook output arrive as user turns but are the harness speaking; on Hearth's store
+# they dominated 20% of transcript chunks. Each closed block is indexed as one marker line: a
+# notice keeps its summary, a command its name and arguments. A block is a closing tag and the
+# nearest opening tag before it, so a tag a person typed (unclosed, or before a real block) stays
+# as typed with the words around it. A peer session's message is never changed, and neither is an
+# assistant turn. Blocks are found with str.find, not regexes, in one pass: once a closing tag is
+# missing after some point, no later opening tag has one either, so it is never searched again.
+_MARKER_CAP = 160
+_PEER_TAGS = ("cross-session-message", "agent-message")
+_COMMAND_TAG = re.compile(r"<(command-message|command-name|command-args)>")
+_COMMAND_GAP = re.compile(r"[ \t]*\n?[ \t]*")  # an older format indents each tag on its own line
+
+
+def _one_line(text: str, cap: int = _MARKER_CAP) -> str:
+    s = " ".join(text.split())
+    return s if len(s) <= cap else s[: cap - 1] + "…"
+
+
+def _blocks(text: str, opener: str, close: str):
+    """(start, body start, body end, end) of each `close` and the nearest `opener` before it."""
+    pos = 0
+    while (i := text.find(opener, pos)) >= 0:
+        j = text.find(close, i + len(opener))
+        if j < 0:
+            return
+        i = text.rfind(opener, i, j)  # an earlier opener with no close of its own stays as typed
+        yield i, i + len(opener), j, j + len(close)
+        pos = j + len(close)
+
+
+def _sub_blocks(text: str, tag: str, repl) -> str:
+    out, pos = [], 0
+    for start, b0, b1, end in _blocks(text, f"<{tag}>", f"</{tag}>"):
+        out += [text[pos:start], repl(text[b0:b1])]
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _notice_marker(body: str) -> str:
+    summary = next(_blocks(body, "<summary>", "</summary>"), None)
+    words = _one_line(body[summary[1]:summary[2]]) if summary else ""
+    return f"[task notice: {words}]" if words else "[task notice]"
+
+
+def _strip_commands(text: str) -> str:
+    """A run of command-message/-name/-args blocks becomes [command: <name> <args>]."""
+    closes: dict[str, int] = {}  # each tag's next closing tag at or after the last search; -1: none left
+
+    def close_after(tag: str, start: int) -> int:
+        c = closes.get(tag)
+        if c is None or 0 <= c < start:
+            c = closes[tag] = text.find(f"</{tag}>", start)
+        return c
+
+    out, pos, scan = [], 0, 0
+    while (i := text.find("<command-", scan)) >= 0:
+        j, words, found, jump = i, [], False, i + 1
+        while m := _COMMAND_TAG.match(text, j):
+            tag = m.group(1)
+            k = close_after(tag, m.end())
+            if k < 0:
+                break
+            nearer = text.rfind(f"<{tag}>", m.end(), k)
+            if nearer >= 0:  # this opener is typed text: a later one owns the close
+                jump = nearer
+                break
+            if tag != "command-message":
+                words.append(text[m.end():k])
+            j = _COMMAND_GAP.match(text, k + len(tag) + 3).end()
+            found = True
+        if not found:
+            scan = jump
+            continue
+        line = _one_line(" ".join(words))
+        out += [text[pos:i], f"[command: {line}]\n" if line else "[command]\n"]
+        pos = scan = j
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _strip_segment(text: str) -> str:
+    text = _sub_blocks(text, "task-notification", _notice_marker)
+    text = _sub_blocks(text, "system-reminder", lambda _: "[system reminder]")
+    text = _sub_blocks(text, "user-prompt-submit-hook", lambda _: "[hook output]")
+    return _strip_commands(text)
+
+
+def _peer_messages(text: str):
+    """(start, end) of each peer session's message, <cross-session-message ...> or
+    <agent-message ...> (Claude Code has used both), up to its own closing tag."""
+    nxt = {t: -2 for t in _PEER_TAGS}  # each tag's next opener at or after pos; -2 unknown, -1 none left
+    pos = 0
+    while True:
+        for t in _PEER_TAGS:
+            if nxt[t] != -1 and nxt[t] < pos:
+                nxt[t] = text.find(f"<{t}", pos)
+        live = [(i, t) for t, i in nxt.items() if i >= 0]
+        if not live:
+            return
+        i, t = min(live)
+        after = i + len(t) + 1
+        if text[after:after + 1] not in (">", " ", "\t", "\n", "\r"):
+            pos = i + 1
+            continue
+        j = text.find(f"</{t}>", after)
+        if j < 0:
+            nxt[t] = -1  # no closing tag after here, so none after any later opener either
+            pos = i + 1
+            continue
+        yield i, j + len(t) + 3
+        pos = j + len(t) + 3
+
+
+def _strip_harness_text(content: str) -> str:
+    """A user turn's harness blocks as marker lines; peer messages inside it as they came."""
+    out, pos = [], 0
+    for start, end in _peer_messages(content):
+        out += [_strip_segment(content[pos:start]), content[start:end]]
+        pos = end
+    out.append(_strip_segment(content[pos:]))
+    return "".join(out)
+
+
+def _meta_text(content: str) -> str:
+    """An isMeta user line is the harness (an expanded skill, a re-invocation note), except a
+    peer session's message, which arrives the same way: keep the message, else one marker line."""
+    peers = [content[a:b] for a, b in _peer_messages(content)]
+    if peers:
+        return "\n".join(peers)
+    first = next((ln for ln in content.splitlines() if ln.strip()), "")
+    return f"[harness text: {_one_line(first, 80)}]" if first else ""
+
 
 def _extract_turn(obj: dict, line_num: int) -> dict | None:
     """Flatten a Claude Code transcript line into {role, content, line_num}."""
@@ -363,6 +497,8 @@ def _extract_turn(obj: dict, line_num: int) -> dict | None:
         return None
 
     content = "\n".join(p for p in content_parts if p).strip()
+    if role == "user":  # harness text arrives as user turns (#175)
+        content = _meta_text(content) if obj.get("isMeta") else _strip_harness_text(content)
     # Bash-mode output pasted into a user turn is tool output too: keep a
     # marker, never the body (MS4CC#117).
     content = _BASH_OUTPUT.sub(r"<\1>[output omitted]</\1>", content).strip()

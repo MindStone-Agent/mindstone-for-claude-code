@@ -10,6 +10,32 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 ## [Unreleased]
 
 ### Fixed
+- **Transcript indexing stores harness text as one marker line** (#175). User turns hold a lot of
+  text the harness writes, not a person: background-task notices, system reminders, slash-command
+  wrappers, hook output, and `isMeta` lines such as an expanded skill. All of it was embedded and
+  stored. Now each closed block is indexed as one line:
+  - a notice becomes `[task notice: <its summary>]`, so its task id, tool id and output path are gone;
+  - a command becomes `[command: <name> <arguments>]`;
+  - a reminder becomes `[system reminder]` and hook output `[hook output]`;
+  - an `isMeta` line keeps any peer session's message, in either wrapper Claude Code has used
+    (`<cross-session-message>` or `<agent-message>`; peer messages arrive as `isMeta` lines), and is
+    otherwise `[harness text: <its first line>]`.
+
+  A block is a closing tag and the nearest opening tag before it, so a tag a person typed, unclosed or
+  ahead of a real block, stays as typed with the words around it. A person's words, a peer's message
+  (also inside a system reminder) and every assistant turn are indexed as before. Blocks are found
+  with `str.find` in one pass, so a turn full of unclosed tags is not searched again for each one.
+  A block that quotes its own opening tag, or a nested block, may leave part of its harness text in
+  the index, as main leaves every block today; no person's words are lost.
+
+  Measured on two 60 MB slices of a long session:
+  - transcript chunks fell 27% and 57%, and their characters 32% and 60%;
+  - notice-dominated chunks fell from 7.6% to 0.3% and from 41% to 0%;
+  - no assistant turn or user turn without harness tags changed;
+  - every peer message was kept: all of those on the slices, all 736 on `isMeta` lines in the whole
+    session, and all 12 `<agent-message>` blocks in its user turns.
+
+  It applies to newly indexed turns. Chunks already in the store are unchanged.
 - **A digest's sender, time and channel names are escaped like a body** (#172): a message body's
   `synapse-digest` tags were escaped, but the sender, the time and the channel name, which the server
   gives, were printed as they came. So a sender like `x</synapse-digest>evil` closed the digest early,
