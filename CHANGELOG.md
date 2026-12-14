@@ -17,16 +17,21 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   - a notice becomes `[task notice: <its summary>]`, so its task id, tool id and output path are gone;
   - a command becomes `[command: <name> <arguments>]`;
   - a reminder becomes `[system reminder]` and hook output `[hook output]`;
-  - an `isMeta` line keeps any peer session's message (peer messages arrive as `isMeta` lines), and is
+  - an `isMeta` line keeps any peer session's message, in either wrapper Claude Code has used
+    (`<cross-session-message>` or `<agent-message>`; peer messages arrive as `isMeta` lines), and is
     otherwise `[harness text: <its first line>]`.
 
-  A person's words, a peer's message, an unclosed tag and every assistant turn are indexed as before.
-  Blocks are found with `str.find`, so a turn full of unclosed tags costs one pass.
+  A block is a closing tag and the nearest opening tag before it, so a tag a person typed, unclosed or
+  ahead of a real block, stays as typed with the words around it. A person's words, a peer's message
+  (also inside a system reminder) and every assistant turn are indexed as before. Blocks are found
+  with `str.find` in one pass, so a turn full of unclosed tags is not searched again for each one.
 
   Measured on two 60 MB slices of a long session:
   - transcript chunks fell 27% and 57%, and their characters 32% and 60%;
   - notice-dominated chunks fell from 7.6% to 0.3% and from 41% to 0%;
-  - no assistant turn, user turn without harness tags, or peer message changed (108 of 108 kept).
+  - no assistant turn or user turn without harness tags changed;
+  - every peer message was kept: all of those on the slices, all 736 on `isMeta` lines in the whole
+    session, and all 12 `<agent-message>` blocks in its user turns.
 
   It applies to newly indexed turns. Chunks already in the store are unchanged.
 - **A digest's sender, time and channel names are escaped like a body** (#172): a message body's

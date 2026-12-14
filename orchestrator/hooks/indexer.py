@@ -319,13 +319,13 @@ _BASH_OUTPUT = re.compile(r"<(bash-stdout|bash-stderr|local-command-stdout)>[\s\
 # Harness text in a user turn (#175): background-task notices, system reminders, slash-command
 # wrappers and hook output arrive as user turns but are the harness speaking; on Hearth's store
 # they dominated 20% of transcript chunks. Each closed block is indexed as one marker line: a
-# notice keeps its summary, a command its name and arguments. An unclosed tag stays as typed, a
-# peer session's message is never changed, and neither is an assistant turn, so text that only
-# mentions these tags keeps its words. Blocks are found with str.find, not regexes: once a closing
-# tag is missing after an opening one, no later opening one has it either, so the scan stops
-# there, and a turn full of unclosed tags costs one pass, not one pass per tag.
+# notice keeps its summary, a command its name and arguments. A block is a closing tag and the
+# nearest opening tag before it, so a tag a person typed (unclosed, or before a real block) stays
+# as typed with the words around it. A peer session's message is never changed, and neither is an
+# assistant turn. Blocks are found with str.find, not regexes, in one pass: once a closing tag is
+# missing after some point, no later opening tag has one either, so it is never searched again.
 _MARKER_CAP = 160
-_PEER_OPEN, _PEER_CLOSE = "<cross-session-message", "</cross-session-message>"
+_PEER_TAGS = ("cross-session-message", "agent-message")
 _COMMAND_TAG = re.compile(r"<(command-message|command-name|command-args)>")
 _COMMAND_GAP = re.compile(r"[ \t]*\n?")
 
@@ -336,12 +336,13 @@ def _one_line(text: str, cap: int = _MARKER_CAP) -> str:
 
 
 def _blocks(text: str, opener: str, close: str):
-    """(start, body start, body end, end) of each `opener` up to the first `close` after it."""
+    """(start, body start, body end, end) of each `close` and the nearest `opener` before it."""
     pos = 0
     while (i := text.find(opener, pos)) >= 0:
         j = text.find(close, i + len(opener))
         if j < 0:
             return
+        i = text.rfind(opener, i, j)  # an earlier opener with no close of its own stays as typed
         yield i, i + len(opener), j, j + len(close)
         pos = j + len(close)
 
@@ -363,21 +364,32 @@ def _notice_marker(body: str) -> str:
 
 def _strip_commands(text: str) -> str:
     """A run of command-message/-name/-args blocks becomes [command: <name> <args>]."""
-    out, pos, scan, unclosed = [], 0, 0, set()
+    closes: dict[str, int] = {}  # each tag's next closing tag at or after the last search; -1: none left
+
+    def close_after(tag: str, start: int) -> int:
+        c = closes.get(tag)
+        if c is None or 0 <= c < start:
+            c = closes[tag] = text.find(f"</{tag}>", start)
+        return c
+
+    out, pos, scan = [], 0, 0
     while (i := text.find("<command-", scan)) >= 0:
-        j, words, found = i, [], False
-        while (m := _COMMAND_TAG.match(text, j)) and m.group(1) not in unclosed:
+        j, words, found, jump = i, [], False, i + 1
+        while m := _COMMAND_TAG.match(text, j):
             tag = m.group(1)
-            k = text.find(f"</{tag}>", m.end())
+            k = close_after(tag, m.end())
             if k < 0:
-                unclosed.add(tag)
+                break
+            nearer = text.rfind(f"<{tag}>", m.end(), k)
+            if nearer >= 0:  # this opener is typed text: a later one owns the close
+                jump = nearer
                 break
             if tag != "command-message":
                 words.append(text[m.end():k])
             j = _COMMAND_GAP.match(text, k + len(tag) + 3).end()
             found = True
         if not found:
-            scan = i + 1
+            scan = jump
             continue
         line = _one_line(" ".join(words))
         out += [text[pos:i], f"[command: {line}]\n" if line else "[command]\n"]
@@ -394,18 +406,29 @@ def _strip_segment(text: str) -> str:
 
 
 def _peer_messages(text: str):
-    """(start, end) of each <cross-session-message ...>...</cross-session-message>."""
+    """(start, end) of each peer session's message, <cross-session-message ...> or
+    <agent-message ...> (Claude Code has used both), up to its own closing tag."""
+    nxt = {t: -2 for t in _PEER_TAGS}  # each tag's next opener at or after pos; -2 unknown, -1 none left
     pos = 0
-    while (i := text.find(_PEER_OPEN, pos)) >= 0:
-        after = text[i + len(_PEER_OPEN): i + len(_PEER_OPEN) + 1]
-        if after not in (">", " ", "\t", "\n", "\r"):
+    while True:
+        for t in _PEER_TAGS:
+            if nxt[t] != -1 and nxt[t] < pos:
+                nxt[t] = text.find(f"<{t}", pos)
+        live = [(i, t) for t, i in nxt.items() if i >= 0]
+        if not live:
+            return
+        i, t = min(live)
+        after = i + len(t) + 1
+        if text[after:after + 1] not in (">", " ", "\t", "\n", "\r"):
             pos = i + 1
             continue
-        j = text.find(_PEER_CLOSE, i + len(_PEER_OPEN))
+        j = text.find(f"</{t}>", after)
         if j < 0:
-            return
-        yield i, j + len(_PEER_CLOSE)
-        pos = j + len(_PEER_CLOSE)
+            nxt[t] = -1  # no closing tag after here, so none after any later opener either
+            pos = i + 1
+            continue
+        yield i, j + len(t) + 3
+        pos = j + len(t) + 3
 
 
 def _strip_harness_text(content: str) -> str:

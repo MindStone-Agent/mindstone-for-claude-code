@@ -20,7 +20,7 @@ pytest.importorskip("sqlite_vec")
 
 import indexer  # noqa: E402
 
-OUTPUT_FILE = "/private/tmp/claude-501/tasks/b0x9q2.output"
+OUTPUT_FILE = "/tmp/tasks/b0x9q2.output"
 
 
 def notice(summary: str | None = 'Background command "Wait for the gate" completed (exit code 0)') -> str:
@@ -34,7 +34,11 @@ def notice(summary: str | None = 'Background command "Wait for the gate" complet
 
 
 def peer(text: str) -> str:
-    return f'<cross-session-message from="bridge:session_01X" from-name="Cairn" from-mode="bypass">\n{text}\n</cross-session-message>'
+    return f'<cross-session-message from="bridge:session_01X" from-name="Peer" from-mode="bypass">\n{text}\n</cross-session-message>'
+
+
+def agent_peer(text: str) -> str:
+    return f'<agent-message from="bridge:session_01X">\n{text}\n</agent-message>'
 
 
 def user(content, **flags) -> dict:
@@ -87,9 +91,9 @@ def test_hook_output_becomes_a_marker():
 
 
 def test_a_meta_line_is_one_marker_line():
-    skill = "# /loop — schedule a recurring or self-paced prompt\n\n" + "Parse the input below. " * 400
+    skill = "# /loop - schedule a recurring or self-paced prompt\n\n" + "Parse the input below. " * 400
     got = turn(user(skill, isMeta=True))
-    assert got == "[harness text: # /loop — schedule a recurring or self-paced prompt]"
+    assert got == "[harness text: # /loop - schedule a recurring or self-paced prompt]"
 
 
 def test_a_meta_peer_message_is_kept_and_its_preamble_dropped():
@@ -137,3 +141,55 @@ def test_chunks_carry_markers_not_notice_bodies():
     assert text.count("[task notice: Run ") == 40
     assert "which pin did 219gate use?" in text and "Console b46c801d." in text
     assert sum(len(c.text) for c in chunks) < 40 * len(notice()) / 3  # the bodies were most of it
+
+
+def test_a_meta_agent_message_is_kept():
+    msg = agent_peer("Both merges are pushed and SHA-checked.")
+    assert turn(user(f"Another Claude session sent a message:\n{msg}\n", isMeta=True)) == msg
+
+
+def test_both_peer_wrappers_in_one_meta_line_are_kept():
+    a, b = peer("first"), agent_peer("second")
+    assert turn(user(f"Another Claude session sent a message:\n{a}\nAnd another:\n{b}", isMeta=True)) == a + "\n" + b
+
+
+def test_an_agent_message_in_an_ordinary_turn_is_never_changed():
+    msg = agent_peer("I quoted <system-reminder>this</system-reminder> on purpose.")
+    assert turn(user(notice() + "\n" + msg)).endswith(msg)
+
+
+def test_a_peer_message_inside_a_system_reminder_is_kept():
+    msg = peer("Land it once the gate passes.")
+    got = turn(user("<system-reminder>\nA peer wrote:\n" + msg + "\n</system-reminder>"))
+    assert msg in got
+
+
+def test_a_typed_tag_before_a_real_block_keeps_the_persons_words():
+    asked = "I keep seeing <system-reminder> in prompts, why?"
+    assert turn(user(asked + "\n<system-reminder>real</system-reminder>")) == asked + "\n[system reminder]"
+    asked = "Why does <task-notification> show up?"
+    assert turn(user(asked + "\n" + notice(summary="done"))) == asked + "\n[task notice: done]"
+    asked = "What is <command-name> for?"
+    got = turn(user(asked + "\n<command-name>/loop</command-name>\n<command-args>/synapse-watch</command-args>"))
+    assert got == asked + "\n[command: /loop /synapse-watch]"
+
+
+# The guards that keep each scan to one pass, timed on the stripping alone (scrub() dominates turn()).
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<command-name>" * 150_000,
+        "<command-name>" * 150_000 + "</command-name>",
+        "<command-name>" * 20_000 + "x" * 4_000_000 + "</command-name>",
+        "<command-message>x</command-message><command-args>" * 40_000,
+        '<cross-session-message from="x">' * 60_000,
+        '<agent-message from="x">' * 80_000,
+        '<agent-message from="x">' * 40_000 + '<cross-session-message from="x">' * 30_000,
+        "<system-reminder>" * 120_000 + "</system-reminder>",
+        "<task-notification><summary>" * 60_000 + "</task-notification>",
+    ],
+)
+def test_each_scan_is_one_pass(text):
+    start = time.monotonic()
+    indexer._strip_harness_text(text)
+    assert time.monotonic() - start < 1.0
