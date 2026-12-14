@@ -15,7 +15,7 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 - **A direct checkout:** after `git pull` (or `/ms4cc-update`), re-run `./orchestrator/bootstrap.sh`, then start a new session so the new hooks load.
 - **A consumer install** (made with `install.sh`): `/ms4cc-update` re-runs the installer, which re-runs bootstrap. Start a new session after it. Until this release the installer didn't lay down `orchestrator/lib/` or `orchestrator/fleet/`, so bootstrap's settings merge stopped and no new hook was wired; 0.6.0's installer copies both (see Fixed).
 - **Nothing else needs a step.** There are no new Python dependencies, the transcript archive picks up where the old full copies left off (#164), and Fleet stays off unless `[fleet]` is turned on.
-- **One output change:** `synapse check` and `synapse await` now mark a body's extra lines with `    | ` (#128), so a script of your own that parses their output may need to allow for it.
+- **One output change:** `synapse check` marks a body's lines after the first with `    | `, and `synapse await` marks every body line (#128); `--json` is unchanged. A script of your own that parses their text output may need to allow for it.
 - **Rolling back to 0.5.0:** re-run bootstrap after checking out 0.5.0. Its `session_start.py` ignores `--page`, so without that the whole context prints six times.
 
 ### Fixed
