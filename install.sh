@@ -122,6 +122,8 @@ section 2 "Installing engine (exact mirror)"
 MIRROR_DIRS=(
   "orchestrator/hooks"
   "orchestrator/integrations"
+  "orchestrator/fleet"      # the Fleet reporter and status line: the fragment wires report.py on 15 events
+  "orchestrator/lib"        # merge-settings.jq: bootstrap's settings merge stops without it
   "orchestrator/runbooks"
   "orchestrator/templates"
 )
