@@ -11,9 +11,15 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 
 ## [0.6.0] — 2026-12-14
 
-**Upgrading from 0.5.0.** `orchestrator/settings.fragment.json` changed: SessionStart now runs in six pages (#167), and the Fleet reporter and the StopFailure and permission-request hooks are wired (synapse#31). After updating (`/ms4cc-update`, or `git pull`), re-run `./orchestrator/bootstrap.sh`, then start a new session so the new hooks load. Nothing else needs a step: there are no new Python dependencies, the transcript archive picks up where the old full copies left off (#164), and Fleet stays off unless `[fleet]` is turned on.
+**Upgrading from 0.5.0.** `orchestrator/settings.fragment.json` changed: SessionStart now runs in six pages (#167), and the Fleet reporter, the StopFailure hook and the needs-input Notification hook are wired (synapse#31).
+- **A direct checkout:** after `git pull` (or `/ms4cc-update`), re-run `./orchestrator/bootstrap.sh`, then start a new session so the new hooks load.
+- **A consumer install** (made with `install.sh`): `/ms4cc-update` re-runs the installer, which re-runs bootstrap. Start a new session after it. Until this release the installer didn't lay down `orchestrator/lib/` or `orchestrator/fleet/`, so bootstrap's settings merge stopped and no new hook was wired; 0.6.0's installer copies both (see Fixed).
+- **Nothing else needs a step.** There are no new Python dependencies, the transcript archive picks up where the old full copies left off (#164), and Fleet stays off unless `[fleet]` is turned on.
+- **One output change:** `synapse check` and `synapse await` now mark a body's extra lines with `    | ` (#128), so a script of your own that parses their output may need to allow for it.
+- **Rolling back to 0.5.0:** re-run bootstrap after checking out 0.5.0. Its `session_start.py` ignores `--page`, so without that the whole context prints six times.
 
 ### Fixed
+- **A consumer install lays down every file its hooks use** (#179): `install.sh` mirrored `orchestrator/hooks/`, `integrations/`, `runbooks/` and `templates/`, but not `orchestrator/lib/` or `orchestrator/fleet/`. On a project installed with it, bootstrap's settings merge stopped (`jq: Could not open .../lib/merge-settings.jq`), so the settings were never re-wired, and the Fleet hooks would point at files that weren't there. Both folders are mirrored now. `orchestrator/tests/test_install_lays_down_every_hook_file.py` installs from the checkout and checks that every file the fragment points a hook at, and the merge filter, is there.
 - **Transcript indexing stores harness text as one marker line** (#175). User turns hold a lot of
   text the harness writes, not a person: background-task notices, system reminders, slash-command
   wrappers, hook output, and `isMeta` lines such as an expanded skill. All of it was embedded and
