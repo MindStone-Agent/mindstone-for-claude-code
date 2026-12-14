@@ -120,15 +120,44 @@ _TAG = re.compile(r"<\s*(/?)\s*synapse-digest", re.IGNORECASE)
 _BREAKS = re.compile("\r\n|[\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
 
 
+def _untag(text: str) -> str:
+    # Nothing a sender wrote or the server gave may open or close the digest.
+    return _TAG.sub(lambda m: "&lt;" + m.group(1) + "synapse-digest", text)
+
+
 def _one_line(field) -> str:
-    # A server-given field (sender, time) can't start a line of its own.
-    return _BREAKS.sub(" ", str(field))
+    # A server-given field (sender, time, channel name) can't start a line of its own or
+    # carry a digest tag (#172). Breaks become spaces; the tag match allows any whitespace
+    # between "<", "/" and the name, a break included.
+    return _untag(_BREAKS.sub(" ", str(field)))
+
+
+def _arg(value) -> str:
+    # A server-given value inside a suggested command: one line, untagged, and quoted so it
+    # stays one argument. Plain channel names and cursors come out unchanged.
+    return shlex.quote(_one_line(value))
+
+
+def _code(text: str) -> str:
+    # A code span a server-given backtick can't end early: its fence is one longer than the
+    # longest backtick run inside (CommonMark), padded when the text has one. Text with no
+    # backtick gets one backtick each side, as before.
+    run = max(map(len, re.findall("`+", text)), default=0)
+    fence, pad = "`" * (run + 1), " " if run else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
+def _shown(field) -> str:
+    # A server-given field printed beside a suggested command: one line, and a backtick in it
+    # is escaped (CommonMark), so it can't pair with the command's fence or a backtick inside it.
+    text = _one_line(field)
+    return text.replace("\\", "\\\\").replace("`", "\\`") if "`" in text else text
 
 
 def _escape(body: str) -> str:
     # A body must not close or open the digest, or start a line that reads as another
     # message or channel header: its continuation lines are indented.
-    body = _TAG.sub(lambda m: "&lt;" + m.group(1) + "synapse-digest", body)
+    body = _untag(body)
     body = _BREAKS.sub("\n", body)
     return body.replace("\n", "\n    ")
 
@@ -141,7 +170,7 @@ def _cut(body: str, cap: int, pointer: str) -> str:
         head = head[:-1]
     if head.count("```") % 2:
         head += "\n```"  # never leave the rest of the digest inside an open fence
-    return f"{head} … [{units(body) - units(head):,} more characters: `check {pointer}`]"
+    return f"{head} … [{units(body) - units(head):,} more characters: {_code('check ' + pointer)}]"
 
 
 def _age_label(seconds: float) -> str:
@@ -213,8 +242,8 @@ def render(
     def line(e: dict) -> str:
         m = e["m"]
         since = _since_for(m)
-        pointer = f"--channel {e['slug']}{flag} --since {since} --limit 1" if since else f"--channel {e['slug']}{flag}"
-        return f"- [{_one_line(m.created_at)}] **{_one_line(m.sender_handle)}**: {_cut(_escape(str(m.body or '')), e['cap'], pointer)}"
+        pointer = f"--channel {_arg(e['slug'])}{flag} --since {_arg(since)} --limit 1" if since else f"--channel {_arg(e['slug'])}{flag}"
+        return f"- [{_shown(m.created_at)}] **{_shown(m.sender_handle)}**: {_cut(_escape(str(m.body or '')), e['cap'], pointer)}"
 
     def notes() -> list[str]:
         out = []
@@ -230,8 +259,8 @@ def render(
             since = _since_for(first)
             window = len(sorted_keys[slug]) - bisect.bisect_left(sorted_keys[slug], start)
             limit = min(window + 5, SERVER_MAX_LIMIT)
-            cmd = (f"`check --channel {slug}{flag} --since {since} --limit {limit}`" if since
-                   else f"`check --channel {slug}{flag} --limit {min(len(fetched[slug]) + 5, SERVER_MAX_LIMIT)}`")
+            cmd = _code(f"check --channel {_arg(slug)}{flag} --since {_arg(since)} --limit {limit}" if since
+                        else f"check --channel {_arg(slug)}{flag} --limit {min(len(fetched[slug]) + 5, SERVER_MAX_LIMIT)}")
             parts = []
             if dropped.get(slug):
                 mine = sum(1 for d in dropped[slug] if d["mine"])
@@ -240,7 +269,7 @@ def render(
             if too_old.get(slug):
                 parts.append(f"{len(too_old[slug])} older than {_age_label(max_age_seconds)}")
             more = " (more than one page: run it again with the --since it prints)" if window + 5 > SERVER_MAX_LIMIT else ""
-            out.append(f"- #{slug}: {'; '.join(parts)}. {cmd} prints them, starting at the first left out{more}.")
+            out.append(f"- #{_shown(slug)}: {'; '.join(parts)}. {cmd} prints them, starting at the first left out{more}.")
         if len(out) > MAX_NOTE_LINES:
             total = sum(len(v) for v in dropped.values())
             mine = sum(1 for v in dropped.values() for d in v if d["mine"])
@@ -262,7 +291,7 @@ def render(
         for slug in order:
             rows = by_slug.get(slug)
             if rows:
-                blocks.append("\n".join([header(slug, len(rows))] + [e["line"] for e in rows]))
+                blocks.append("\n".join([header(_one_line(slug), len(rows))] + [e["line"] for e in rows]))
         n = notes()
         if not blocks and not n:
             return ""
@@ -292,7 +321,7 @@ def render(
     def estimate() -> int:
         """Exactly units(text()): headers are measured with their current row counts, and
         separators are counted as text() joins them."""
-        heads = [units(header(slug, rows_per[slug])) for slug in order if rows_per[slug]]
+        heads = [units(header(_one_line(slug), rows_per[slug])) for slug in order if rows_per[slug]]
         n = notes()
         if not heads and not n:
             return 0
@@ -359,7 +388,7 @@ def render_or_fallback(title: str, channels: Iterable[tuple[str, list]], handle:
         if not n:
             return None
         flag = " --mentions" if kw.get("mentions_only") else ""
-        named = [f"#{str(slug)[:80]}" for slug, msgs in channels if msgs]
+        named = [f"#{_shown(_one_line(slug)[:80])}" for slug, msgs in channels if msgs]  # cut, then escape: never split a pair
         slugs = ", ".join(named[:MAX_FALLBACK_CHANNELS]) + (
             f" and {len(named) - MAX_FALLBACK_CHANNELS} more" if len(named) > MAX_FALLBACK_CHANNELS else "")
         return (f"<synapse-digest>\n# {title}\n\n{n} new message(s) on {slugs} could not be rendered; "
