@@ -68,6 +68,8 @@ SKIP_NOT_OURS = "the stored chunks aren't what this chunker made from these line
 SKIP_ASSISTANT = "an assistant turn would change"
 SKIP_PEER = "a peer message would not survive verbatim"
 SKIP_UNCHANGED = "unchanged: nothing to strip"
+SKIP_UNREAD = "lines not found in the transcript"
+SKIP_EMPTY = "nothing left after stripping"
 
 
 def notice_chars(text: str) -> int:
@@ -197,8 +199,9 @@ def turn_guard(lines: list[str], first_line: int) -> str:
                 return SKIP_ASSISTANT
         elif before["role"] == "user":
             kept = after["content"] if after else ""
-            for a, b in indexer._peer_messages(before["content"]):
-                if before["content"][a:b] not in kept:
+            spans = Counter(before["content"][a:b] for a, b in indexer._peer_messages(before["content"]))
+            for span, n in spans.items():
+                if kept.count(span) < n:
                     return SKIP_PEER
     return ""
 
@@ -220,6 +223,9 @@ def check_group(g: Group, lines: list[str], pending: set[int]) -> None:
         g.skip = reason
         return
     new = indexer.chunk_transcript(text, g.source, start_line_offset=g.start - 1)
+    if not new:  # never delete a group's rows without new chunks for its lines
+        g.skip = SKIP_EMPTY
+        return
     if Counter(_stored_form(c) for c in new) == stored:
         g.skip = SKIP_UNCHANGED
         return
@@ -262,9 +268,15 @@ def plan(conn: sqlite3.Connection, only_source: str | None = None) -> list[Group
             elif not path.is_file():
                 g.skip = SKIP_NO_FILE
         todo = {(g.start, g.end): g for g in groups if not g.skip}
+        checked: set[tuple[int, int]] = set()
         if todo:
             for rng, lines in iter_line_ranges(path, list(todo)):
                 check_group(todo[rng], lines, pending)  # only this group's lines are held
+                checked.add(rng)
+        for rng, g in todo.items():  # a group the stream never reached is never swapped
+            if rng not in checked and not g.skip:
+                g.skip = SKIP_UNREAD
+                g.new, g.reuse = [], {}
         picked.extend(groups)
     return picked
 
@@ -321,8 +333,19 @@ def embed_into_staging(store: VectorStore, embedder, groups: list[Group], stagin
     out = out or sys.stdout
     st = _staging(staging)
     conn = store._conn_or_init()
-    done = {k for (k,) in st.execute("SELECT key FROM staged_group")}
+    staged = dict(st.execute("SELECT key, plan_hash FROM staged_group"))
+    done = set()
+    for g in groups:
+        if g.skip or staged.get(g.key) != g.plan_hash:
+            continue
+        rows = st.execute("SELECT start_line, end_line, text FROM staged_chunk WHERE key = ?", (g.key,)).fetchall()
+        if chunks_hash(rows) == g.plan_hash:
+            done.add(g.key)
     todo = [g for g in groups if not g.skip and g.key not in done]
+    for g in todo:  # staged under another plan, or altered since: stage it again from scratch
+        st.execute("DELETE FROM staged_chunk WHERE key = ?", (g.key,))
+        st.execute("DELETE FROM staged_group WHERE key = ?", (g.key,))
+    st.commit()
     embedded = 0
     pos = 0
     while pos < len(todo):
@@ -407,6 +430,12 @@ def swap(store: VectorStore, groups: list[Group], staging: Path) -> dict:
     return counts
 
 
+def open_read_only(db: Path) -> sqlite3.Connection:
+    """The store, read-only. The path goes through a file URI (as_uri percent-encodes #, ? and %),
+    so no path can drop mode=ro or name another file."""
+    return sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     root = Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -428,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
     staging = a.staging or a.db.with_name(a.db.name + ".restrip-177")
 
     if a.dry_run:  # read-only: a dry run never writes, or creates, a database
-        conn = sqlite3.connect(f"file:{a.db}?mode=ro", uri=True)
+        conn = open_read_only(a.db)
         print(f"planning ({a.db}, read-only)")
         report(conn, plan(conn, a.source))
         conn.close()

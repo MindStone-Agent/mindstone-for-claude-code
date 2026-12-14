@@ -478,21 +478,6 @@ def test_a_missing_staged_chunk_stops_the_swap(tmp_path):
     assert dump(db) == before
 
 
-def test_a_reused_vector_is_the_matching_rows_own(tmp_path):
-    src, db, store = build(tmp_path)
-    g = next(g for g in restrip.plan(store._conn_or_init()) if not g.skip and g.reuse)
-    i, rowid = next(iter(g.reuse.items()))
-    row = next(r for r in g.rows if r.rowid == rowid)
-    assert (row.start, row.end, row.text) == restrip._stored_form(g.new[i])
-    fake = FakeEmbedder()
-    staging = tmp_path / "staging.db"
-    restrip.embed_into_staging(store, fake, [g], staging)
-    staged = sqlite3.connect(staging).execute(
-        "SELECT vec FROM staged_chunk WHERE key = ? AND idx = ?", (g.key, i)).fetchone()[0]
-    own = store._conn_or_init().execute("SELECT embedding FROM vec_chunks WHERE rowid = ?", (rowid,)).fetchone()[0]
-    assert staged == own and row.text not in fake.texts
-
-
 def test_a_row_waiting_on_a_rescrub_is_embedded_fresh(tmp_path):
     src, db, store = build(tmp_path)
     conn = store._conn_or_init()
@@ -526,30 +511,158 @@ def test_each_embed_failure_guard_stops_the_run_on_its_own(tmp_path, fault):
     assert dump(db) == before
 
 
-def test_a_dry_run_opens_the_store_read_only(tmp_path):
-    missing = tmp_path / "typo.db"
-    with pytest.raises(SystemExit):
-        restrip.main(["--dry-run", "--db", str(missing)])
-    assert not missing.exists()
-    src, db, store = build(tmp_path)
-    store.close()
-    db.chmod(0o444)
-    try:
-        assert restrip.main(["--dry-run", "--db", str(db)]) == 0
-    finally:
-        db.chmod(0o644)
+# ---------------------------------------------------------------------------
+# Round 2 review (#178)
+# ---------------------------------------------------------------------------
+
+def long_turn3(src: Path) -> str:
+    """A turn split in three: two pieces of exactly the piece limit, then a short last piece."""
+    body_limit = max(256, indexer.MAX_CHUNK_CHARS - (len(str(src)) + 80))
+    avail = max(128, body_limit - len("[assistant]: "))
+    out: list[str] = []
+    i = 0
+    for _ in range(2):
+        block: list[str] = []
+        while len("\n".join(block + [f"YAK-{i:03d} keeps the three-piece turn's place"])) <= avail:
+            block.append(f"YAK-{i:03d} keeps the three-piece turn's place")
+            i += 1
+        block[-1] += "." * (avail - len("\n".join(block)))
+        out.append("\n".join(block))
+    out.append("\n".join(f"YAK-{j:03d} keeps the three-piece turn's place" for j in range(i, i + 4)))
+    return "\n".join(out)
+
+
+def test_reuse_maps_each_unchanged_chunk_to_its_own_row(tmp_path):
+    def three(src):
+        return [user("A question."), assistant(long_turn3(src)), user(notice(4, size=40)),
+                user("A person again." * 60), assistant("End.")]
+    src, db, store = build_with(tmp_path, three)
+    g = next(g for g in restrip.plan(store._conn_or_init()) if not g.skip)
+    assert len(g.rows) >= 3 and len(g.reuse) >= 2
+    rows = {r.rowid: r for r in g.rows}
+    for i, rowid in g.reuse.items():  # the middle piece too, not just the first row
+        assert (rows[rowid].start, rows[rowid].end, rows[rowid].text) == restrip._stored_form(g.new[i])
+    assert len(set(g.reuse.values())) == len(g.reuse)
+    fake = FakeEmbedder()
+    staging = tmp_path / "staging.db"
+    restrip.embed_into_staging(store, fake, [g], staging)
+    conn = store._conn_or_init()
+    for i, rowid in g.reuse.items():
+        staged = sqlite3.connect(staging).execute(
+            "SELECT vec FROM staged_chunk WHERE key = ? AND idx = ?", (g.key, i)).fetchone()[0]
+        own = conn.execute("SELECT embedding FROM vec_chunks WHERE rowid = ?", (rowid,)).fetchone()[0]
+        assert staged == own and rows[rowid].text not in fake.texts
+
+
+def many_notices(src: Path) -> list[dict]:
+    out = []
+    for i in range(8):
+        out += [user(f"Plain message {i} from a person." * 40), assistant(f"Reply {i}."), user(notice(10 + i, size=60))]
+    return out + [assistant("Last.")]
 
 
 def test_the_dry_run_lists_every_group_it_leaves_alone(tmp_path, capsys):
-    src, db, store = build(tmp_path)
+    src, db, store = build_with(tmp_path, many_notices)
     conn = store._conn_or_init()
-    for g in restrip.plan(conn)[:3]:
+    for g in restrip.plan(conn):
         conn.execute("UPDATE chunks SET text = text || ' [older]' WHERE rowid = ?", (g.rows[0].rowid,))
     conn.commit()
     groups = restrip.plan(conn)
     restrip.report(conn, groups)
     shown = capsys.readouterr().out
     left = [g for g in groups if g.skip]
-    assert len(left) >= 3
+    assert len(left) >= 6
+    assert shown.count("left alone:") == len(left)
     for g in left:
         assert f"{g.source} lines {g.start}-{g.end}" in shown
+
+
+def test_the_dry_run_connection_cannot_write(tmp_path):
+    src, db, store = build(tmp_path)
+    store.close()
+    conn = restrip.open_read_only(db)
+    with pytest.raises(sqlite3.OperationalError):
+        conn.execute("UPDATE chunks SET last_seen_at = 0")
+    conn.close()
+    missing = tmp_path / "typo.db"
+    with pytest.raises(SystemExit):
+        restrip.main(["--dry-run", "--db", str(missing)])
+    assert not missing.exists()
+
+
+def test_a_store_under_an_odd_path_is_read_read_only(tmp_path):
+    odd = tmp_path / "a#b?c%41d"
+    odd.mkdir()
+    src, db, store = build(odd)
+    store.close()
+    sibling = tmp_path / "aAd"  # what %41 would decode to, if the path were taken as a URI
+    before = sorted(p.name for p in odd.iterdir())
+    assert restrip.main(["--dry-run", "--db", str(db)]) == 0
+    assert sorted(p.name for p in odd.iterdir()) == before
+    assert not sibling.exists() and not (tmp_path / "a").exists()
+    conn = restrip.open_read_only(db)
+    assert conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] > 0
+
+
+def test_a_group_staged_under_another_plan_is_staged_again_and_swapped(tmp_path):
+    src, db, store = build(tmp_path)
+    groups = restrip.plan(store._conn_or_init())
+    ok = [g for g in groups if not g.skip]
+    staging = tmp_path / "staging.db"
+    restrip.embed_into_staging(store, FakeEmbedder(), groups, staging)
+    st = sqlite3.connect(staging)
+    st.execute("UPDATE staged_group SET plan_hash = 'an older plan' WHERE key = ?", (ok[0].key,))
+    st.execute("UPDATE staged_chunk SET text = text || ' XOLDX' WHERE key = ? AND idx = 0", (ok[1].key,))
+    st.commit()
+    st.close()
+    again = FakeEmbedder()
+    restrip.embed_into_staging(store, again, groups, staging)
+    assert again.calls >= 1  # both altered groups were embedded again
+    assert restrip.swap(store, groups, staging) == {"swapped": len(ok), "stale": 0, "staged_mismatch": 0}
+    for g in ok:
+        assert rows_in(db, g.start, g.end) == expected(src, g.start, g.end)
+
+
+def test_a_group_the_stream_never_reaches_is_never_swapped(tmp_path, monkeypatch):
+    src, db, store = build(tmp_path)
+    real = restrip.iter_line_ranges
+
+    def stops_early(path, ranges):  # a reader that misses the last range (an iterator bug)
+        items = list(real(path, ranges))
+        yield from items[:-1]
+    monkeypatch.setattr(restrip, "iter_line_ranges", stops_early)
+    groups = restrip.plan(store._conn_or_init())
+    assert any(g.skip == restrip.SKIP_UNREAD for g in groups)
+    assert all(g.new for g in groups if not g.skip)
+    before = dump(db)
+    store.close()
+    monkeypatch.setattr(embedder, "Embedder", lambda *a, **k: FakeEmbedder())
+    snap = tmp_path / "snap.db"
+    restrip.main(["--apply", "--db", str(db), "--snapshot", str(snap), "--staging", str(tmp_path / "st.db")])
+    unread = [g for g in groups if g.skip == restrip.SKIP_UNREAD]
+    after = dump(db)
+    for g in unread:
+        assert Counter((r[3], r[4], r[5]) for r in after if g.start <= r[3] and r[4] <= g.end) == \
+            Counter((r[3], r[4], r[5]) for r in before if g.start <= r[3] and r[4] <= g.end)
+
+
+def test_a_truncated_transcript_leaves_the_cut_group_alone(tmp_path, monkeypatch):
+    src, db, store = build(tmp_path)
+    groups = restrip.plan(store._conn_or_init())
+    g = max((g for g in groups if not g.skip), key=lambda g: g.end)
+    lines = src.read_text().split("\n")
+    src.write_text("\n".join(lines[:g.start - 1]))  # cut just before the group's first line
+    again = next(x for x in restrip.plan(store._conn_or_init()) if x.key == g.key)
+    assert again.skip == restrip.SKIP_SHORT and not again.new
+
+
+def test_a_dropped_copy_of_a_repeated_peer_message_is_caught(tmp_path, monkeypatch):
+    def twice(src):
+        return [user("A question."), assistant("An answer."),
+                user(notice(5, size=60) + "\n" + PEER + "\n" + PEER),
+                assistant("Noted twice."), user("A person again." * 60), assistant("End.")]
+    src, db, store = build_with(tmp_path, twice)
+    real = indexer._strip_harness_text
+    monkeypatch.setattr(indexer, "_strip_harness_text", lambda c: real(c).replace(PEER, "", 1))
+    g = next(g for g in restrip.plan(store._conn_or_init()) if g.start <= 3 <= g.end)
+    assert g.skip == restrip.SKIP_PEER

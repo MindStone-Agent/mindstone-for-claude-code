@@ -31,7 +31,8 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
     that no re-scrub is waiting on. Then `vectors.db` is copied with SQLite's backup API to a new
     file (`--snapshot`, required, never overwritten), and each transcript's groups are swapped in
     one transaction, each only if its stored rows and its staged chunks are still the ones read
-    and planned. Any interruption, Ctrl-C included, rolls the whole swap back.
+    and planned. Any interruption, Ctrl-C included, rolls back the transcript being swapped;
+    transcripts already swapped stay swapped, and a rerun finishes the rest.
   - **Run it:** `--dry-run` opens the store read-only and prints the counts; `--apply --snapshot
     <new file>` does it. The swap holds the store's write lock for seconds on a large transcript,
     and the hooks wait only 5 s for it, so run `--apply` with no Claude Code session open.
