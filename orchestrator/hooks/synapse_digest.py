@@ -138,6 +138,15 @@ def _arg(value) -> str:
     return shlex.quote(_one_line(value))
 
 
+def _code(text: str) -> str:
+    # A code span a server-given backtick can't end early: its fence is one longer than the
+    # longest backtick run inside (CommonMark), padded when the text has one. Text with no
+    # backtick gets one backtick each side, as before.
+    run = max(map(len, re.findall("`+", text)), default=0)
+    fence, pad = "`" * (run + 1), " " if run else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
 def _escape(body: str) -> str:
     # A body must not close or open the digest, or start a line that reads as another
     # message or channel header: its continuation lines are indented.
@@ -154,7 +163,7 @@ def _cut(body: str, cap: int, pointer: str) -> str:
         head = head[:-1]
     if head.count("```") % 2:
         head += "\n```"  # never leave the rest of the digest inside an open fence
-    return f"{head} … [{units(body) - units(head):,} more characters: `check {pointer}`]"
+    return f"{head} … [{units(body) - units(head):,} more characters: {_code('check ' + pointer)}]"
 
 
 def _age_label(seconds: float) -> str:
@@ -243,8 +252,8 @@ def render(
             since = _since_for(first)
             window = len(sorted_keys[slug]) - bisect.bisect_left(sorted_keys[slug], start)
             limit = min(window + 5, SERVER_MAX_LIMIT)
-            cmd = (f"`check --channel {_arg(slug)}{flag} --since {_arg(since)} --limit {limit}`" if since
-                   else f"`check --channel {_arg(slug)}{flag} --limit {min(len(fetched[slug]) + 5, SERVER_MAX_LIMIT)}`")
+            cmd = _code(f"check --channel {_arg(slug)}{flag} --since {_arg(since)} --limit {limit}" if since
+                        else f"check --channel {_arg(slug)}{flag} --limit {min(len(fetched[slug]) + 5, SERVER_MAX_LIMIT)}")
             parts = []
             if dropped.get(slug):
                 mine = sum(1 for d in dropped[slug] if d["mine"])
