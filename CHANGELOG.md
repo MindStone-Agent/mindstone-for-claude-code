@@ -25,6 +25,8 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   ahead of a real block, stays as typed with the words around it. A person's words, a peer's message
   (also inside a system reminder) and every assistant turn are indexed as before. Blocks are found
   with `str.find` in one pass, so a turn full of unclosed tags is not searched again for each one.
+  A block that quotes its own opening tag, or a nested block, may leave part of its harness text in
+  the index, as main leaves every block today; no person's words are lost.
 
   Measured on two 60 MB slices of a long session:
   - transcript chunks fell 27% and 57%, and their characters 32% and 60%;

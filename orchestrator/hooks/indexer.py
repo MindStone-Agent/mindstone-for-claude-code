@@ -327,7 +327,7 @@ _BASH_OUTPUT = re.compile(r"<(bash-stdout|bash-stderr|local-command-stdout)>[\s\
 _MARKER_CAP = 160
 _PEER_TAGS = ("cross-session-message", "agent-message")
 _COMMAND_TAG = re.compile(r"<(command-message|command-name|command-args)>")
-_COMMAND_GAP = re.compile(r"[ \t]*\n?")
+_COMMAND_GAP = re.compile(r"[ \t]*\n?[ \t]*")  # an older format indents each tag on its own line
 
 
 def _one_line(text: str, cap: int = _MARKER_CAP) -> str:

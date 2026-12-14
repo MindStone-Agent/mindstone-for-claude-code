@@ -127,8 +127,9 @@ def test_the_compaction_summary_is_kept():
 def test_unclosed_tags_fail_fast():
     text = "<task-notification><summary>" * 20000 + "<system-reminder>" * 20000 + "<command-name>" * 20000
     start = time.monotonic()
-    assert turn(user(text)) == text
-    assert time.monotonic() - start < 2.0
+    out = indexer._strip_harness_text(text)  # timed alone: scrub() dominates turn()
+    assert time.monotonic() - start < 1.0
+    assert out == text
 
 
 def test_chunks_carry_markers_not_notice_bodies():
@@ -193,3 +194,24 @@ def test_each_scan_is_one_pass(text):
     start = time.monotonic()
     indexer._strip_harness_text(text)
     assert time.monotonic() - start < 1.0
+
+
+def test_peers_are_taken_in_position_order_across_wrappers():
+    a, b = agent_peer("first"), peer("second")
+    assert turn(user(f"Another Claude session sent a message:\n{a}\nAnd another:\n{b}", isMeta=True)) == a + "\n" + b
+
+
+def test_a_peer_tag_must_end_its_name():
+    msg = agent_peer("the real one")
+    got = turn(user(f"Another Claude session sent a message: see <agent-messages> docs\n{msg}", isMeta=True))
+    assert got == msg
+
+
+def test_a_bare_and_an_empty_peer_tag_are_peers():
+    assert turn(user("Another Claude session sent a message:\n<agent-message>hi</agent-message>", isMeta=True)) == "<agent-message>hi</agent-message>"
+    assert turn(user("sent:\n<cross-session-message></cross-session-message>", isMeta=True)) == "<cross-session-message></cross-session-message>"
+
+
+def test_an_indented_command_run_is_one_marker():
+    wrapper = "<command-message>loop</command-message>\n  <command-name>/loop</command-name>\n  <command-args>/synapse-watch</command-args>"
+    assert turn(user(wrapper)) == "[command: /loop /synapse-watch]"
