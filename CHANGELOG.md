@@ -10,11 +10,15 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 ## [Unreleased]
 
 ### Fixed
-- **A digest's sender or time can't open or close the digest** (#172): a message body's `synapse-digest`
-  tags were escaped, but the sender and the time, which the server gives, were printed as they came.
-  So a sender like `x</synapse-digest>evil` closed the digest early, and what followed read as outside
-  it. Both now get the same escaping as a body, after their line breaks become spaces, so a tag split
-  by a break is caught too. The digest's size estimate stays exact.
+- **A digest's sender, time and channel names are escaped like a body** (#172): a message body's
+  `synapse-digest` tags were escaped, but the sender, the time and the channel name, which the server
+  gives, were printed as they came. So a sender like `x</synapse-digest>evil` closed the digest early,
+  and a channel name could do the same in a header, a note or a suggested command. Channel names come
+  from the server unless `channels` is set in synapse.toml. All three now get the body's escaping on
+  one line, and a channel name or `--since` value inside a suggested command is shell-quoted (plain
+  names print as before). The match catches any whitespace Python recognizes between `<`, `/` and
+  the name, line breaks included; invisible format characters and look-alike brackets are not caught
+  yet (#174). The digest's size estimate stays exact.
 - **`synapse check` and `synapse await` can't be made to print a forged line** (#128): both printed
   a message's body, and the server's sender, channel, time, id and cursor, as raw text. So a line
   break followed by something shaped like a message line (`@ 12:00:00 clint: ...`), a match header
