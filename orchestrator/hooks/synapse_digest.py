@@ -115,8 +115,14 @@ def _identity(message):
 
 
 _TAG = re.compile(r"<\s*(/?)\s*synapse-digest", re.IGNORECASE)
-# Every character a reader may take as a line break.
-_BREAKS = re.compile("\r\n|[\r\n\v\f\x85\u2028\u2029]")
+# Every character a reader may take as a line break: str.splitlines' set, so a Python
+# consumer's split is covered as well as a model's or grep's.
+_BREAKS = re.compile("\r\n|[\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
+def _one_line(field) -> str:
+    # A server-given field (sender, time) can't start a line of its own.
+    return _BREAKS.sub(" ", str(field))
 
 
 def _escape(body: str) -> str:
@@ -208,7 +214,7 @@ def render(
         m = e["m"]
         since = _since_for(m)
         pointer = f"--channel {e['slug']}{flag} --since {since} --limit 1" if since else f"--channel {e['slug']}{flag}"
-        return f"- [{m.created_at}] **{m.sender_handle}**: {_cut(_escape(str(m.body or '')), e['cap'], pointer)}"
+        return f"- [{_one_line(m.created_at)}] **{_one_line(m.sender_handle)}**: {_cut(_escape(str(m.body or '')), e['cap'], pointer)}"
 
     def notes() -> list[str]:
         out = []

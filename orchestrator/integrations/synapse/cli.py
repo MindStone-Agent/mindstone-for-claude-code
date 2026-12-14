@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -81,6 +82,31 @@ def _fmt_time(iso: str) -> str:
         return ts.astimezone().strftime("%H:%M:%S")
     except ValueError:
         return iso
+
+
+# Every character a reader may take as a line break: str.splitlines' set, so a Python
+# consumer's split is covered as well as grep's (the digest uses the same, hooks/synapse_digest.py).
+_BREAKS = re.compile("\r\n|[\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
+# Controls that can move a terminal's cursor or hide text (a backspace, an escape sequence).
+_CONTROLS = re.compile("[\x00-\x08\x0e-\x1b\x1f\x7f-\x84\x86-\x9f]")
+_BODY_LINE = "    | "
+
+
+def _visible(text: str) -> str:
+    """Terminal controls shown as \\xNN, so a body can't hide the marker on a terminal."""
+    return _CONTROLS.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+
+
+def _one_line(field: object) -> str:
+    """A server-given header field (sender, channel, time, id, cursor) on one line, controls shown (#128)."""
+    return _visible(_BREAKS.sub(" ", str(field)))
+
+
+def _body_lines(body: str) -> str:
+    """A body with its continuation lines marked, so no line of it reads as another
+    message, a match header or this command's own output (#128). A reader or a script
+    can then trust any line that doesn't start with the marker."""
+    return _visible(_BREAKS.sub("\n", body)).replace("\n", "\n" + _BODY_LINE)
 
 
 # --- subcommands ---------------------------------------------------
@@ -541,9 +567,9 @@ def cmd_check(args: argparse.Namespace) -> int:
     for m in (page.messages if since else reversed(page.messages)):
         ts = _fmt_time(m.created_at)
         prefix = "@" if cfg.handle in m.mentioned_handles else " "
-        print(f"{prefix} {ts} {m.sender_handle:>12s}: {m.body}")
+        print(f"{prefix} {_one_line(ts)} {_one_line(m.sender_handle):>12s}: {_body_lines(str(m.body or ''))}")
     if since and getattr(page, "next_cursor", None):
-        print(f"(more: run again with --since {page.next_cursor})")
+        print(f"(more: run again with --since {_one_line(page.next_cursor)})")
     return 0
 
 
@@ -659,8 +685,8 @@ def cmd_await(args: argparse.Namespace) -> int:
         return 1
 
     print(
-        f"synapse: matched [{msg.id[:8]}…] from {msg.sender_handle} "
-        f"in #{msg.channel} at {_fmt_time(msg.created_at)}"
+        f"synapse: matched [{_one_line(msg.id[:8])}…] from {_one_line(msg.sender_handle)} "
+        f"in #{_one_line(msg.channel)} at {_one_line(_fmt_time(msg.created_at))}"
     )
     if args.json:
         import json as _json
@@ -682,7 +708,8 @@ def cmd_await(args: argparse.Namespace) -> int:
         preview = msg.body if args.full else msg.body[:500]
         if not args.full and len(msg.body) > 500:
             preview += f"… ({len(msg.body)} chars total — use --full for entire body)"
-        print(preview)
+        # Every line of the body is marked: its first line follows the match header.
+        print(_BODY_LINE + _body_lines(preview))
     return 0
 
 
