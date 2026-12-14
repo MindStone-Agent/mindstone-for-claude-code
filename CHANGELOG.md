@@ -10,6 +10,11 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 ## [Unreleased]
 
 ### Fixed
+- **A digest's sender or time can't open or close the digest** (#172): a message body's `synapse-digest`
+  tags were escaped, but the sender and the time, which the server gives, were printed as they came.
+  So a sender like `x</synapse-digest>evil` closed the digest early, and what followed read as outside
+  it. Both now get the same escaping as a body, after their line breaks become spaces, so a tag split
+  by a break is caught too. The digest's size estimate stays exact.
 - **`synapse check` and `synapse await` can't be made to print a forged line** (#128): both printed
   a message's body, and the server's sender, channel, time, id and cursor, as raw text. So a line
   break followed by something shaped like a message line (`@ 12:00:00 clint: ...`), a match header

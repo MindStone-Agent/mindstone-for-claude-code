@@ -120,15 +120,21 @@ _TAG = re.compile(r"<\s*(/?)\s*synapse-digest", re.IGNORECASE)
 _BREAKS = re.compile("\r\n|[\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
 
 
+def _untag(text: str) -> str:
+    # Nothing a sender wrote or the server gave may open or close the digest.
+    return _TAG.sub(lambda m: "&lt;" + m.group(1) + "synapse-digest", text)
+
+
 def _one_line(field) -> str:
-    # A server-given field (sender, time) can't start a line of its own.
-    return _BREAKS.sub(" ", str(field))
+    # A server-given field (sender, time) can't start a line of its own or carry a digest
+    # tag (#172). Breaks go first, so a tag split by one still reads as a tag here.
+    return _untag(_BREAKS.sub(" ", str(field)))
 
 
 def _escape(body: str) -> str:
     # A body must not close or open the digest, or start a line that reads as another
     # message or channel header: its continuation lines are indented.
-    body = _TAG.sub(lambda m: "&lt;" + m.group(1) + "synapse-digest", body)
+    body = _untag(body)
     body = _BREAKS.sub("\n", body)
     return body.replace("\n", "\n    ")
 
