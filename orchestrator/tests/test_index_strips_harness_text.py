@@ -85,6 +85,10 @@ def test_a_slash_command_keeps_its_name_and_arguments():
     assert turn(user("<command-name>/checkpoint</command-name>")) == "[command: /checkpoint]"
 
 
+def test_an_empty_block_is_a_marker():
+    assert turn(user("<system-reminder></system-reminder>")) == "[system reminder]"
+
+
 def test_hook_output_becomes_a_marker():
     got = turn(user("<user-prompt-submit-hook>recall: 4 chunks, 9,000 chars</user-prompt-submit-hook>\nship it"))
     assert got == "[hook output]\nship it"
