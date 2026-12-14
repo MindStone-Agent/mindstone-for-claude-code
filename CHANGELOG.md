@@ -9,6 +9,10 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-14
+
+**Upgrading from 0.5.0.** `orchestrator/settings.fragment.json` changed: SessionStart now runs in six pages (#167), and the Fleet reporter and the StopFailure and permission-request hooks are wired (synapse#31). After updating (`/ms4cc-update`, or `git pull`), re-run `./orchestrator/bootstrap.sh`, then start a new session so the new hooks load. Nothing else needs a step: there are no new Python dependencies, the transcript archive picks up where the old full copies left off (#164), and Fleet stays off unless `[fleet]` is turned on.
+
 ### Fixed
 - **Transcript indexing stores harness text as one marker line** (#175). User turns hold a lot of
   text the harness writes, not a person: background-task notices, system reminders, slash-command
@@ -151,6 +155,27 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   layer now send nothing unless the session is marked as the agent's, by `MS4CC_FLEET_AGENT=<handle>`
   at launch or by claiming a running session with `orchestrator/fleet/claim.py`. Default deny, with no
   network call for any other session.
+- **Synapse mentions no longer vanish when several sessions are open** (`orchestrator/integrations/synapse/state.py`,
+  `cli.py`, `hooks/synapse_user_prompt_submit.py`, `hooks/synapse_session_start.py`) (#137, closes #136): all sessions
+  shared one cursor, so the first session to read a mention advanced it for every other open session, which then never
+  saw it. Each Claude Code session now keeps its own cursor, `~/.synapse/<handle>.cursor.<session_id>.json`. The
+  SessionStart and prompt hooks take the session id from their stdin JSON (`session_id`, or `sessionId`; a bounded read
+  that stops once a whole document has arrived, so a stalled writer cannot hold up a prompt) and the `fetch` CLI takes it
+  from `CLAUDE_CODE_SESSION_ID`. SessionStart pins each configured channel in its own session's file instead of moving
+  the shared cursor, so a second session starting later cannot hide mentions from the first. A channel SessionStart did
+  not pin (a member channel not listed in `channels`, or one with no mentions) is seeded from the shared cursor on that
+  session's first read. A failed cursor write is rolled back so those mentions repeat rather than being lost; session
+  files idle for 14 days are deleted; with no session id the shared cursor is used as before. `fetch` still writes
+  nothing without `--advance-cursor`. Known limits: with no session id, SessionStart and the hooks still move the shared
+  cursor, and the shared seed of an unpinned channel can be stale (older mentions replayed once); the hook and the CLI
+  must agree on the id (`CLAUDE_CODE_SESSION_ID` matched the hook's `session_id` when checked, also after a compaction;
+  with no env var the CLI falls back to the shared cursor); after a Claude Code resume, `CLAUDE_CODE_SESSION_ID` in the Bash tool keeps the original id while the hooks
+  get the new one, so the `fetch` CLI and the hooks use different cursor files: expect a mention to surface twice, never to be
+  lost (observed once, #138); whether the id survives `/clear` is not verified; the hooks and a CLI fetch in one session rewrite the same file without a lock, so at worst a cursor moves back
+  and a mention repeats; pruning runs only from the hooks; SessionStart still lists only the newest `limit_per_channel`
+  mentions (as before), so older unread ones are skipped, and on a resume or compact of the same session it lists them again,
+  so some repeat; the channel name in `channels` must match the server's slug exactly for SessionStart's pin to be found; a prompt whose stdin does not arrive in time falls back to,
+  and writes, the shared cursor for that prompt. Tests: `orchestrator/tests/test_synapse_session_cursors.py`.
 
 ### Added
 - **No unverified hypotheses** (`AGENTS.md`) (#163): Clint's standing rule of 2026-08-31. An agent
@@ -230,29 +255,6 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   start of this paragraph still depends on noticing that you are relying on an output" (was "This
   trigger still depends on noticing the act"). Proposed by Aegis, from a snapshot step that worked when
   run by hand but did not run for eight weeks because nothing scheduled it.
-
-### Fixed
-- **Synapse mentions no longer vanish when several sessions are open** (`orchestrator/integrations/synapse/state.py`,
-  `cli.py`, `hooks/synapse_user_prompt_submit.py`, `hooks/synapse_session_start.py`) (#137, closes #136): all sessions
-  shared one cursor, so the first session to read a mention advanced it for every other open session, which then never
-  saw it. Each Claude Code session now keeps its own cursor, `~/.synapse/<handle>.cursor.<session_id>.json`. The
-  SessionStart and prompt hooks take the session id from their stdin JSON (`session_id`, or `sessionId`; a bounded read
-  that stops once a whole document has arrived, so a stalled writer cannot hold up a prompt) and the `fetch` CLI takes it
-  from `CLAUDE_CODE_SESSION_ID`. SessionStart pins each configured channel in its own session's file instead of moving
-  the shared cursor, so a second session starting later cannot hide mentions from the first. A channel SessionStart did
-  not pin (a member channel not listed in `channels`, or one with no mentions) is seeded from the shared cursor on that
-  session's first read. A failed cursor write is rolled back so those mentions repeat rather than being lost; session
-  files idle for 14 days are deleted; with no session id the shared cursor is used as before. `fetch` still writes
-  nothing without `--advance-cursor`. Known limits: with no session id, SessionStart and the hooks still move the shared
-  cursor, and the shared seed of an unpinned channel can be stale (older mentions replayed once); the hook and the CLI
-  must agree on the id (`CLAUDE_CODE_SESSION_ID` matched the hook's `session_id` when checked, also after a compaction;
-  with no env var the CLI falls back to the shared cursor); after a Claude Code resume, `CLAUDE_CODE_SESSION_ID` in the Bash tool keeps the original id while the hooks
-  get the new one, so the `fetch` CLI and the hooks use different cursor files: expect a mention to surface twice, never to be
-  lost (observed once, #138); whether the id survives `/clear` is not verified; the hooks and a CLI fetch in one session rewrite the same file without a lock, so at worst a cursor moves back
-  and a mention repeats; pruning runs only from the hooks; SessionStart still lists only the newest `limit_per_channel`
-  mentions (as before), so older unread ones are skipped, and on a resume or compact of the same session it lists them again,
-  so some repeat; the channel name in `channels` must match the server's slug exactly for SessionStart's pin to be found; a prompt whose stdin does not arrive in time falls back to,
-  and writes, the shared cursor for that prompt. Tests: `orchestrator/tests/test_synapse_session_cursors.py`.
 
 ## [0.5.0] — 2026-09-27
 
