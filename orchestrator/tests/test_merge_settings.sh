@@ -237,6 +237,13 @@ if merge_real_off "$TMP/r1.json" > "$TMP/r3.json" 2> "$TMP/er3" && merge_real_of
     assert "real fragment, Fleet off: SessionStart page $k/7 merged once" \
       "$(count_cmd "$TMP/r4.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py --page $k/7")" "1"
   done
+  # And once per auto-memory page (--auto-memory-page k/20): the cut-off lines of Claude Code's index.
+  for k in $(seq 1 20); do
+    assert "real fragment, Fleet off: auto-memory page $k/20 merged once" \
+      "$(count_cmd "$TMP/r4.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py --auto-memory-page $k/20")" "1"
+  done
+  assert "real fragment: 27 session_start.py entries in all (7 context + 20 auto-memory)" \
+    "$(jq --arg c "$ORCH/hooks/session_start.py " '[.hooks.SessionStart[].hooks[].command | select(contains($c))] | length' "$TMP/r4.json")" "27"
 
   assert "real fragment: no unpaged SessionStart entry left" \
     "$(count_cmd "$TMP/r4.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py")" "0"
@@ -257,6 +264,8 @@ if merge_real_off "$TMP/six_pages.json" > "$TMP/r5.json" 2> "$TMP/er5"; then
     assert "upgrade from six pages: --page $k/7 merged once" \
       "$(count_cmd "$TMP/r5.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py --page $k/7")" "1"
   done
+  assert "upgrade from six pages: all 20 auto-memory pages merged" \
+    "$(jq --arg c "$ORCH/hooks/session_start.py --auto-memory-page " '[.hooks.SessionStart[].hooks[].command | select(contains($c))] | length' "$TMP/r5.json")" "20"
   assert "upgrade from six pages: the foreign SessionStart hook is kept" \
     "$(count_cmd "$TMP/r5.json" "echo foreign-start")" "1"
 else bad "six-page upgrade merge failed: $(cat "$TMP/er5")"; fi

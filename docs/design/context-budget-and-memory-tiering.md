@@ -228,21 +228,21 @@ for one event run in parallel, and the documentation doesn't say in which order 
 reach the model, so each page says which part it is.
 
 The settings fragment registers `session_start.py` seven times, as `--page 1/7` through
-`--page 7/7` (six until the auto-memory lines below took a page of their own). Sizes here are
-counted in UTF-16 code units (an emoji counts twice), which is never less than a count of
-characters, so a page under 10,000 units is under the cap however Claude Code counts. Each process:
+`--page 7/7` (six until 2026-12-16, when six left 56 memory names out of the index on Hearth's
+store), and twenty more times for Claude Code's auto-memory index (below). Sizes here are counted in
+UTF-16 code units (an emoji counts twice), which is never less than a count of characters, so a page
+under 10,000 units is under the cap however Claude Code counts. Each `--page` process:
 
 1. caps the handoff at two pages (`HANDOFF_MAX_UNITS`): it keeps the head, where the handoff
    states what is live, and the end of the file: PreCompact's whole `## RECENT TAIL` section
    (up to half the room), whose heading says those snippets are newer than the head, or the last
    half page when there is no such section. Between them it says how many characters are left in
-   the file. Then come the lines Claude Code cuts off its auto-memory index, at most one page
-   (see below). Identity, the user and the constitution follow them, so a handoff of any size
-   leaves them at least four pages. Identity and the user are never deferred: a store where they
+   the file. Identity, the user and the constitution follow it, so a handoff of any size
+   leaves them at least five pages. Identity and the user are never deferred: a store where they
    alone need more than that loses the end of the text at the split, says so on the last page,
    and fails `--check`;
-2. sets the budget to what the pages hold after the handoff, the auto-memory lines and a margin,
-   or to `MS4CC_CONTEXT_BUDGET_CHARS` when that is smaller;
+2. sets the budget to what the pages hold after the handoff and a margin, or to
+   `MS4CC_CONTEXT_BUDGET_CHARS` when that is smaller;
 3. takes the shared text for this SessionStart, or builds it (`shared_page_text`). The first
    process to take a lock builds the text and saves it to a private folder in the temp directory,
    and the others read that copy, so every page splits one text even when the hour turns or a file
@@ -262,10 +262,11 @@ characters, so a page under 10,000 units is under the cap however Claude Code co
    its own page, wrapped as `<session-context part="k/n">`; a page past the end prints nothing.
 
 `session_start.py --check` measures what a live session gets: seven pages after the largest handoff
-(compact framing, capped) and the auto-memory lines for the directory it runs in, fitted. It
-prints where Claude Code's cut falls in that index and how many lines were added. It fails on a
-missing binding rule, a missing index, an index that can't hold every memory's name, or text that
-needs more pages than the fragment registers, and reports every failure. `--check --unpaged` keeps the old single-block measurement, and so do
+(compact framing, capped), fitted, and the auto-memory pages for the directory it runs in. It
+prints where Claude Code's cut falls in that index and how many auto-memory pages the cut-off lines
+use. It fails on a missing binding rule, a missing index, an index that can't hold every memory's
+name, text that needs more pages than the fragment registers, or cut-off lines that need more
+auto-memory pages than it registers, and reports every failure. `--check --unpaged` keeps the old single-block measurement, and so do
 `runbooks/acceptance_harness.py` and `runbooks/invariant_audit.py`: they measure the unpaged budget
 (`MS4CC_CONTEXT_BUDGET_CHARS`, default 80,000), which holds more than a live paged session.
 
@@ -285,9 +286,9 @@ admits no narrative body.
 `<config dir>/projects/<project>/memory/MEMORY.md`, into every session, but only "the first 200
 lines or 25KB, whichever comes first" (its memory docs), and warns that the rest "were cut off".
 Hearth's index had reached 26,712 bytes in 112 lines, so lines 106 to 112 never reached a
-session. Memory and index files are never trimmed to fit, so SessionStart loads the lines Claude
-Code cuts off, up to one page, and names the file and line range of any remainder
-(`auto_memory_block`):
+session; sessions inside this repository lose about 220 lines of a 355-line index. Memory and index
+files are never trimmed to fit, so SessionStart loads every line Claude Code cuts off, in pages of
+their own (`auto_memory_parts`, `--auto-memory-page k/20`):
 
 - **Which file.** The folder Claude Code uses: `autoMemoryDirectory` when a settings file sets it
   to an absolute path or one starting `~/` (managed, project-local, project, then user settings;
@@ -309,15 +310,33 @@ Code cuts off, up to one page, and names the file and line range of any remainde
   trailing whitespace), and numbers lines from that body; the hook counts the whole file and
   numbers file lines, so its cut is earlier still and its line numbers can be higher than the ones
   in Claude Code's warning by the frontmatter's length.
-- **Where it goes.** After the handoff, before `<orchestrator-context>`, under a heading that says
-  Claude Code's limit cut these lines off and names the file. It takes at most one page
-  (`AUTO_MEMORY_MAX_UNITS`); past that it shows the first lines whole and names the line range left
-  to read in the file. Its size comes out of the page budget like the handoff's, and the seventh
-  page is what keeps that from costing the rest: on Hearth's store, the same lines inside six pages
-  left 136 memory names out of the index instead of 56; in seven, all 268 are listed and `--check`
-  passes. The lines go into the context, and into the private page-share copy the pages are cut
-  from, as the rest of the context does; stderr and `--check` get counts and the path, and an
-  error reading the file is reported by its type alone.
+- **Where it goes.** Into pages of its own. The fragment registers `--auto-memory-page 1/20` to
+  `--auto-memory-page 20/20` (`AUTO_MEMORY_PAGES`). Each process reads the index once per
+  SessionStart through the same private share as the context pages (keyed apart from them), splits
+  the cut-off lines between lines into parts of at most `PAGE_CHARS` units (a line longer than a part
+  is split inside it), and prints its own part, or nothing when there is no such part. Every part
+  says which file lines it carries; the first says Claude Code's limit cut them off, names the file
+  and gives the number of parts. The context pages never carry these lines, so they take no room
+  from the handoff, identity, the user, the constitution or the memory index: from inside this
+  repository, #181's one page inside the context left 51 memory names out of the index and 186 of
+  its 227 lines out of the session; with pages of their own, all 268 names are listed, lines 129 to
+  355 (227 lines: every line Claude Code cuts, and the overlap) load in 6 auto-memory pages, and
+  `--check` passes.
+- **How many.** Twenty parts hold about 185,000 units: about 875 lines of 208 characters, the
+  average of the 120 lines of Cairn's 588-line index that Claude Code loads. An index of 588 such
+  lines loses 468 and needs 11 parts; a test fixes its size at 12 parts or fewer, and at 15 or fewer with
+  250-character lines. An index that needs more than twenty loads the first twenty, the twentieth
+  names the line range that did not load, stderr says so, and `--check` fails with "the auto-memory
+  cap was hit". Raising the cap means registering more pages in the fragment and raising
+  `AUTO_MEMORY_PAGES` with it; a test holds the two equal.
+- **What it costs.** An index under Claude Code's limit, or no index, costs no context: every
+  auto-memory page prints nothing. Each SessionStart still starts the twenty processes: 0.14 to 0.16
+  seconds of wall time for all twenty here, in parallel with the context pages. An index over the
+  limit costs what its cut-off lines take, about 9,500 units a page. The lines go into the context,
+  and into the private page-share copy the parts are cut from, as the rest of the context does;
+  stderr and `--check` get counts and the path, and an error reading the file is reported by its
+  type alone. Without `--page` or `--auto-memory-page` the hook prints one block with every
+  cut-off line after the handoff.
 
 **Rolling back.** The page entries come from the fragment, not the hook. Rolling the hook back to a
 version without `--page` while the page entries stay in settings.json prints the whole block once

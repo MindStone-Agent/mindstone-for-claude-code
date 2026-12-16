@@ -1,7 +1,9 @@
 """Claude Code loads only the start of its auto-memory index (the first 200 lines or 25KB of
-<config dir>/projects/<project>/memory/MEMORY.md) and cuts off the rest. SessionStart puts the
-lines past that cut into the session's context, starting a few lines early, as many as fit in one
-page, and names the file and line range of any that don't. Nothing is trimmed from the file."""
+<config dir>/projects/<project>/memory/MEMORY.md) and cuts off the rest. SessionStart puts every
+line past that cut into the session's context, starting a few lines early, in pages of its own
+(--auto-memory-page k/n) that take no room from the context pages. An index too long for the pages
+registered gets its remaining range named on the last page and fails --check. Nothing is trimmed
+from the file."""
 
 from __future__ import annotations
 
@@ -50,11 +52,23 @@ def write_index(config: Path, project: Path, lines: list[str] | bytes) -> Path:
     return path
 
 
-def injected_lines(block: str) -> list[str]:
-    """The index lines a block carries: everything between its intro and its closing tag."""
-    body = block.split(HEADING + "\n", 1)[1].split("\n", 1)[1]
-    body = body.rsplit("\n</auto-memory-overflow>", 1)[0]
-    return [l for l in body.split("\n") if not l.startswith("[MS4CC: lines ")]
+PART = re.compile(r'<auto-memory-overflow part="(\d+)/(\d+)">\n(.*?)\n</auto-memory-overflow>', re.DOTALL)
+POINTER = re.compile(r"\[MS4CC: lines (\d+)-(\d+) of `([^`]+)` \(about ([\d,]+) characters\) are NOT in this session")
+
+
+def part_bodies(text: str) -> list[list[str]]:
+    """Each auto-memory part's index lines: after its heading and the blank line that ends it,
+    without the closing tag or a closing pointer."""
+    out = []
+    for m in PART.finditer(text):
+        body = m.group(3).split("\n\n", 1)[1]
+        out.append([l for l in body.split("\n") if not POINTER.match(l)])
+    return out
+
+
+def injected_lines(text: str) -> list[str]:
+    """Every index line the auto-memory parts in `text` carry, in order."""
+    return [l for body in part_bodies(text) for l in body]
 
 
 def missing(text: str, lines: list[str]) -> list[str]:
@@ -76,8 +90,13 @@ def env(tmp_path, monkeypatch):
     return config, project
 
 
-def block_for(project: Path, **kw) -> str:
-    return ss.auto_memory_block({"cwd": str(project)}, **kw)
+def parts_for(project: Path, n: int | None = None) -> list[str]:
+    return ss.auto_memory_parts({"cwd": str(project)}, n or ss.AUTO_MEMORY_PAGES)
+
+
+def block_for(project: Path, n: int | None = None) -> str:
+    """All the parts as one text, "" when there are none."""
+    return "\n".join(parts_for(project, n))
 
 
 # ---------------------------------------------------------------- where the cut falls
@@ -109,7 +128,7 @@ def test_an_index_over_the_size_limit_injects_exactly_the_lines_past_the_cut_wit
     assert injected_lines(block) == lines[94:]
     assert lines[93] not in block, "line 94 is before the overlap and Claude Code loads it"
     assert HEADING in block and str(path) in block and "starts at line 95" in block
-    assert u16(block) <= ss.AUTO_MEMORY_MAX_UNITS
+    assert len(parts_for(project)) == 1 and u16(block) <= ss.PAGE_CHARS
 
 
 def test_an_index_over_the_line_limit_injects_from_line_198(env):
@@ -281,7 +300,7 @@ def test_a_long_project_path_finds_the_hashed_folder(env):
     lines = fixed_lines(120, 249)
     want.write_text("\n".join(lines) + "\n")
     assert ss.auto_memory_index(project) == want
-    assert injected_lines(ss.auto_memory_block({"cwd": str(project)})) == lines[94:]
+    assert injected_lines(block_for(project)) == lines[94:]
 
 
 def test_a_lookup_error_never_reaches_stderr(env, monkeypatch, capsys):
@@ -337,7 +356,7 @@ def test_claude_project_dir_wins_over_the_hook_cwd(env, monkeypatch, tmp_path):
     lines = fixed_lines(120, 249)
     write_index(config, project, lines)
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(project))
-    assert injected_lines(ss.auto_memory_block({"cwd": str(other)})) == lines[94:]
+    assert injected_lines("\n".join(ss.auto_memory_parts({"cwd": str(other)}))) == lines[94:]
 
 
 def test_auto_memory_turned_off_adds_nothing(env, monkeypatch):
@@ -388,42 +407,112 @@ def test_a_named_project_folder_is_used_beside_a_config_dir(env, monkeypatch):
     assert ss.auto_memory_index(project) is None
 
 
+FRAGMENT = HOOKS.parent / "settings.fragment.json"
+
+
+def fragment_problems(text: str) -> list[str]:
+    """How the fragment's page registrations differ from SESSION_PAGES context pages and
+    AUTO_MEMORY_PAGES auto-memory pages, each registered once as k/n."""
+    problems = []
+    for flag, n in (("--page", ss.SESSION_PAGES), ("--auto-memory-page", ss.AUTO_MEMORY_PAGES)):
+        pages = re.findall(rf"session_start\.py {flag} (\d+)/(\d+)\"", text)
+        if sorted(int(k) for k, _ in pages) != list(range(1, n + 1)):
+            problems.append(f"{flag}: registered {sorted(int(k) for k, _ in pages)}, want 1..{n}")
+        if {int(m) for _, m in pages} != {n}:
+            problems.append(f"{flag}: page counts {sorted({int(m) for _, m in pages})}, want {n}")
+    return problems
+
+
 def test_the_fragment_registers_exactly_session_pages_pages():
-    text = (HOOKS.parent / "settings.fragment.json").read_text(encoding="utf-8")
-    pages = re.findall(r"session_start\.py --page (\d+)/(\d+)", text)
-    n = ss.SESSION_PAGES
-    assert sorted(int(k) for k, _ in pages) == list(range(1, n + 1)), pages
-    assert {int(m) for _, m in pages} == {n}, pages
+    text = FRAGMENT.read_text(encoding="utf-8")
+    assert fragment_problems(text) == []
+    assert ss.AUTO_MEMORY_PAGES == 20 and ss.SESSION_PAGES == 7
 
 
-# ---------------------------------------------------------------- the cap
+def test_control_one_fewer_auto_memory_page_registered_fails_the_fragment_test():
+    text = FRAGMENT.read_text(encoding="utf-8")
+    last = f"--auto-memory-page {ss.AUTO_MEMORY_PAGES}/{ss.AUTO_MEMORY_PAGES}\""
+    entry = re.search(r'\n\s*\{\s*"type": "command",\s*"command": "[^"]*' + re.escape(last) + r'\s*\},', text)
+    assert entry, "control: the last auto-memory entry is where this control expects it"
+    assert fragment_problems(text[:entry.start()] + text[entry.end():])
 
-def test_an_overflow_larger_than_its_page_shows_what_fits_and_names_the_rest(env):
+
+# ---------------------------------------------------------------- the parts
+
+def part_labels(text: str) -> list[tuple[int, int, int, int]]:
+    """(k, n, first line, last line) of every part, from its heading."""
+    out = []
+    for m in PART.finditer(text):
+        k, n = int(m.group(1)), int(m.group(2))
+        lab = re.search(r"lines (\d+)-(\d+)", m.group(3).split("\n\n", 1)[0])
+        out.append((k, n, int(lab.group(1)), int(lab.group(2))))
+    return out
+
+
+def test_a_long_overflow_fills_several_parts_every_line_once_in_order(env):
+    config, project = env
+    lines = fixed_lines(400, 249)
+    write_index(config, project, lines)
+    parts = parts_for(project)
+    a = ss.LAST_AUTO_MEMORY
+    assert 1 < len(parts) == a["needed"] == a["parts"] <= ss.AUTO_MEMORY_PAGES
+    assert all(u16(p) <= ss.PAGE_CHARS for p in parts)
+    assert injected_lines("\n".join(parts)) == lines[94:]
+    labels = part_labels("\n".join(parts))
+    assert [(k, n) for k, n, _, _ in labels] == [(k, len(parts)) for k in range(1, len(parts) + 1)]
+    assert labels[0][2] == 95 and labels[-1][3] == 400
+    assert all(nxt[2] == cur[3] + 1 for cur, nxt in zip(labels, labels[1:])), labels
+    assert a["first_missing"] is None and "NOT in this session" not in "\n".join(parts)
+
+
+def test_a_line_longer_than_a_part_is_split_inside_it_and_kept(env):
+    config, project = env
+    lines = fixed_lines(120, 249)
+    lines[100] = "- " + "z" * 20_000
+    write_index(config, project, lines)
+    parts = parts_for(project)
+    assert all(u16(p) <= ss.PAGE_CHARS for p in parts) and len(parts) >= 3
+    got = injected_lines("\n".join(parts))
+    assert "".join(got) == "".join(lines[94:]), "the long line was not carried whole"
+    assert got[:6] == lines[94:100] and got[-19:] == lines[101:]
+
+
+@pytest.mark.parametrize("width,most", [(207, 12), (249, 15)])
+def test_a_588_line_index_fits_its_468_cut_lines_with_headroom(env, width, most):
+    """Cairn's index is 588 lines and loses 468: its first 120 fill Claude Code's 25,000, so about
+    208 bytes a line (width 207 plus the newline). Width 249 is a line longer than either index
+    measured here. Both fit in AUTO_MEMORY_PAGES with room to spare."""
+    config, project = env
+    lines = fixed_lines(588, width)
+    path = write_index(config, project, lines)
+    cut = claude_code_cut(path.read_bytes())
+    if width == 207:
+        assert cut == 121 and 588 - cut + 1 == 468, cut
+    parts = parts_for(project)
+    a = ss.LAST_AUTO_MEMORY
+    assert injected_lines("\n".join(parts)) == lines[a["start"] - 1:]
+    assert a["start"] <= cut and a["first_missing"] is None
+    assert all(u16(p) <= ss.PAGE_CHARS for p in parts)
+    assert a["needed"] <= most < ss.AUTO_MEMORY_PAGES, a["needed"]
+
+
+def test_past_the_registered_parts_the_last_one_names_the_rest(env, capsys):
     config, project = env
     lines = fixed_lines(400, 249)
     path = write_index(config, project, lines)
-    block = block_for(project)
+    parts = parts_for(project, 3)
     a = ss.LAST_AUTO_MEMORY
-    assert u16(block) <= ss.AUTO_MEMORY_MAX_UNITS
-    shown = injected_lines(block)
-    assert 0 < len(shown) == a["shown"] < a["lines"]
-    assert shown == lines[94:94 + len(shown)], "not the first lines past the cut, in order"
-    first_hidden = 95 + len(shown)
-    m = re.search(r"\[MS4CC: lines (\d+)-(\d+) of `([^`]+)` \(about ([\d,]+) characters\) did not fit", block)
-    assert m, "the rest is not named"
-    assert (int(m.group(1)), int(m.group(2)), m.group(3)) == (first_hidden, 400, str(path))
-    assert int(m.group(4).replace(",", "")) == u16("\n".join(lines[first_hidden - 1:]))
-    assert f"from line {first_hidden}" in block
-
-
-def test_a_single_line_longer_than_the_page_is_named_not_dropped(env):
-    config, project = env
-    lines = fixed_lines(120, 249)
-    lines[100] = "- " + "z" * 12_000
-    write_index(config, project, lines)
-    block = block_for(project)
-    assert u16(block) <= ss.AUTO_MEMORY_MAX_UNITS
-    assert "[MS4CC: lines 101-120 of" in block and injected_lines(block) == lines[94:100]
+    assert len(parts) == 3 < a["needed"] and all(u16(p) <= ss.PAGE_CHARS for p in parts)
+    shown = injected_lines("\n".join(parts))
+    assert shown == lines[94:94 + len(shown)]
+    m = POINTER.search(parts[-1])
+    assert m, "the last part does not name what is missing"
+    first = 95 + len(shown)
+    assert (int(m.group(1)), int(m.group(2)), m.group(3)) == (first, 400, str(path)) == (a["first_missing"], 400, str(path))
+    assert int(m.group(4).replace(",", "")) == u16("\n".join(lines[first - 1:]))
+    assert "needs" in parts[0] and "NOT in this session" in parts[0]
+    err = capsys.readouterr().err
+    assert f"lines {first}-400 are not in this session" in err and "entry 0" not in err
 
 
 # ---------------------------------------------------------------- the hook
@@ -476,90 +565,195 @@ def pages(run, n, **kw):
     return [run(["--page", f"{k}/{n}"], **kw) for k in range(1, n + 1)]
 
 
+def memory_pages(run, n=None, **kw):
+    n = n or ss.AUTO_MEMORY_PAGES
+    return [run(["--auto-memory-page", f"{k}/{n}"], **kw) for k in range(1, n + 1)]
+
+
+def mutant(tmp_path, monkeypatch, old: str, new: str):
+    """session_start.py with one change, built from the real file so the control breaks loudly if
+    the line it changes moves, and pointed at the same test store as ss."""
+    src = (HOOKS / "session_start.py").read_text(encoding="utf-8")
+    assert src.count(old) == 1, "the line this control changes moved: update the control"
+    path = tmp_path / f"session_start_mutant_{abs(hash(old)) % 10**8}.py"
+    path.write_text(src.replace(old, new), encoding="utf-8")
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    for name in ("IDENTITY_FILE", "USER_FILE", "LOG_FILE", "MEMORY_DIR", "HANDOFF_PATH", "PAGE_SHARE_DIR",
+                 "AUTO_MEMORY_MANAGED_SETTINGS"):
+        monkeypatch.setattr(m, name, getattr(ss, name))
+    monkeypatch.setattr(m, "kick_deferred_embed", lambda: None)
+    return m
+
+
+def check(monkeypatch, module=ss):
+    monkeypatch.setattr(module, "PAGE_BUDGET", None)
+    monkeypatch.setattr(module, "NOW_OVERRIDE", None)
+    monkeypatch.setattr(sys, "argv", ["session_start.py", "--check"])
+    out = io.StringIO()
+    with redirect_stdout(out), redirect_stderr(io.StringIO()):
+        rc = module.check_mode()
+    return rc, out.getvalue()
+
+
+def test_the_auto_memory_pages_carry_every_cut_off_line(orch):
+    run, lines = orch
+    got = memory_pages(run)
+    assert all(u16(p) <= ss.PAGE_CHARS for p in got)
+    assert sum(1 for p in got if p) == 1 and all(p == "" for p in got[1:]), "a page with nothing printed"
+    assert injected_lines("\n".join(got)) == lines[94:]
+
+
 @pytest.mark.parametrize("n", [ss.SESSION_PAGES, 6])
-def test_the_pages_carry_every_cut_off_line_and_everything_else(orch, n):
+def test_the_context_pages_carry_everything_else_and_no_index_line(orch, n):
     """With the fragment's pages, and with six (an install that hasn't re-run bootstrap)."""
     run, lines = orch
     got = pages(run, n)
     joined = "\n".join(got)
     assert all(u16(p) <= HOOK_CAP for p in got)
-    assert missing(joined, lines[94:]) == []
     assert "test handoff marker" in got[0] and "I am the test agent." in joined and "The operator." in joined
-    assert joined.index("test handoff marker") < joined.index(HEADING) < joined.index("<orchestrator-context>")
     for i in range(60):
         assert f"Rule {i:02d} always holds" in joined
     assert "did not fit in" not in joined
+    assert HEADING not in joined and missing(joined, lines[94:]) == lines[94:]
+
+
+def overflow_free(run, config, project, lines):
+    """The context pages, and check's budget and index counts, with no index and with a 588-line
+    index: the auto-memory lines must not change a character of them."""
+    out = {}
+    for label, index in (("none", None), ("588", fixed_lines(588, 249))):
+        path = config / "projects" / escaped(project) / "memory" / "MEMORY.md"
+        if index is None:
+            path.unlink(missing_ok=True)
+        else:
+            write_index(config, project, index)
+        out[label] = pages(run, ss.SESSION_PAGES, source=f"startup-{label}")
+    return out
+
+
+def test_the_auto_memory_lines_take_no_room_from_the_context_pages(orch, env):
+    run, lines = orch
+    config, project = env
+    got = overflow_free(run, config, project, lines)
+    assert got["none"] == got["588"]
 
 
 def test_a_single_block_carries_them_too(orch):
     run, lines = orch
     single = run([])
-    assert missing(single, lines[94:]) == [] and "<session-context" not in single
+    assert injected_lines(single) == lines[94:] and "<session-context" not in single
 
 
 def test_after_a_clear_they_still_load(orch):
     run, lines = orch
-    joined = "\n".join(pages(run, ss.SESSION_PAGES, source="clear"))
-    assert missing(joined, lines[94:]) == [] and "test handoff marker" not in joined
+    assert injected_lines("\n".join(memory_pages(run, source="clear"))) == lines[94:]
+    assert "test handoff marker" not in "\n".join(pages(run, ss.SESSION_PAGES, source="clear"))
 
 
 def test_the_hook_logs_no_line_of_the_index(orch, monkeypatch):
     run, lines = orch
     pages(run, ss.SESSION_PAGES)
+    memory_pages(run)
+    memory_pages(run, 1)
     run([])
-    out = io.StringIO()
-    monkeypatch.setattr(sys, "argv", ["session_start.py", "--check"])
-    monkeypatch.setattr(ss, "PAGE_BUDGET", None)
-    err = io.StringIO()
-    with redirect_stdout(out), redirect_stderr(err):
-        ss.check_mode()
-    assert "SECRET-MARKER" not in run.stderr + out.getvalue() + err.getvalue()
-    assert "SECRET-MARKER" in "\n".join(pages(run, ss.SESSION_PAGES)), "control: the marker is injected"
+    rc, out = check(monkeypatch)
+    assert "SECRET-MARKER" not in run.stderr + out
+    assert "SECRET-MARKER" in "\n".join(memory_pages(run)), "control: the marker is injected"
 
 
-def test_check_reports_the_cut(orch, monkeypatch):
-    run, lines = orch
-    out = io.StringIO()
-    monkeypatch.setattr(sys, "argv", ["session_start.py", "--check"])
-    with redirect_stdout(out), redirect_stderr(io.StringIO()):
-        rc = ss.check_mode()
-    report = out.getvalue()
+def test_check_reports_the_cut_and_passes(orch, monkeypatch):
+    rc, report = check(monkeypatch)
     assert rc == 0, report
     assert re.search(r"auto memory +.*MEMORY\.md: Claude Code's limit falls at line 98 of 120 at the "
-                     r"earliest; lines 95-120 added, 26 of 26 shown", report), report
-    assert f"pages           " in report and f"of {ss.SESSION_PAGES}," in report
+                     rf"earliest; lines 95-120 added in 1 of {ss.AUTO_MEMORY_PAGES} auto-memory pages, "
+                     r"largest [\d,]+ UTF-16 units", report), report
+    assert "pages           " in report and f"of {ss.SESSION_PAGES}," in report
+
+
+def test_a_355_line_index_like_the_ms4cc_repos_passes_check(orch, env, monkeypatch):
+    """The MS4CC repo's own index: 355 lines, 74,550 bytes (210 a line). Every cut-off line goes
+    into the auto-memory pages, the context pages keep every rule and memory name, and --check
+    passes."""
+    run, _ = orch
+    config, project = env
+    lines = fixed_lines(355, 209)
+    path = write_index(config, project, lines)
+    assert path.stat().st_size == 74_550
+    rc, report = check(monkeypatch)
+    r = ss.LAST_ASSEMBLY
+    assert rc == 0 and "FAIL" not in report, report
+    assert r["index_unlisted"] == 0 and r["invariants_admitted"] == r["invariants_total"] == 60
+    a = ss.LAST_AUTO_MEMORY
+    got = memory_pages(run)
+    assert injected_lines("\n".join(got)) == lines[a["start"] - 1:]
+    assert sum(1 for p in got if p) == a["needed"] < ss.AUTO_MEMORY_PAGES
+    assert all(u16(p) <= ss.PAGE_CHARS for p in got)
+    assert all(u16(p) <= HOOK_CAP for p in pages(run, ss.SESSION_PAGES))
+
+
+def test_past_the_cap_check_fails_and_the_last_page_names_the_rest(orch, env, monkeypatch):
+    run, _ = orch
+    config, project = env
+    lines = fixed_lines(400, 249)
+    path = write_index(config, project, lines)
+    monkeypatch.setattr(ss, "AUTO_MEMORY_PAGES", 3)
+    rc, report = check(monkeypatch)
+    a = ss.LAST_AUTO_MEMORY
+    assert rc == 1, report
+    assert (f"FAIL: the auto-memory cap was hit: the cut-off lines of {path} need {a['needed']} pages and "
+            f"only 3 are registered (AUTO_MEMORY_PAGES), so lines {a['first_missing']}-400") in report, report
+    got = memory_pages(run, 3)
+    m = POINTER.search(got[-1])
+    assert m and int(m.group(1)) == a["first_missing"]
+    assert injected_lines("\n".join(got)) == lines[94:a["first_missing"] - 1]
 
 
 # ---------------------------------------------------------------- positive controls (mutants)
 
-def test_control_without_the_injection_the_page_test_fails(orch, monkeypatch):
-    """The page test above must fail when the hook adds nothing: same run, injection removed."""
+def test_control_without_the_parts_the_page_test_fails(orch, monkeypatch):
     run, lines = orch
-    monkeypatch.setattr(ss, "auto_memory_block", lambda hook_input, max_units=0: "")
-    joined = "\n".join(pages(run, ss.SESSION_PAGES))
-    assert missing(joined, lines[94:]) == lines[94:]
+    monkeypatch.setattr(ss, "auto_memory_parts", lambda hook_input, n=0: [])
+    assert injected_lines("\n".join(memory_pages(run))) == []
 
 
-def test_control_a_hook_built_without_the_wiring_fails_the_page_test(orch, tmp_path, monkeypatch):
-    """A source mutant: session_start.py with main() prepending only the handoff, as before this
-    change. Built from the real file, so the control breaks if the wiring line moves."""
+def test_control_a_hook_that_never_prints_its_part_fails_the_page_test(orch, tmp_path, monkeypatch):
     run, lines = orch
-    src = (HOOKS / "session_start.py").read_text(encoding="utf-8")
-    wiring = "    preamble = \"\\n\\n\".join(p for p in (handoff, auto_memory_block(hook_input)) if p)\n"
-    assert src.count(wiring) == 1, "the wiring line changed: update this control"
-    mutant_path = tmp_path / "session_start_mutant.py"
-    mutant_path.write_text(src.replace(wiring, "    preamble = handoff\n"), encoding="utf-8")
-    spec = importlib.util.spec_from_file_location("session_start_mutant", mutant_path)
-    mutant = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mutant)
-    for name in ("IDENTITY_FILE", "USER_FILE", "LOG_FILE", "MEMORY_DIR", "HANDOFF_PATH", "PAGE_SHARE_DIR",
-                 "AUTO_MEMORY_MANAGED_SETTINGS"):
-        monkeypatch.setattr(mutant, name, getattr(ss, name))
-    monkeypatch.setattr(mutant, "kick_deferred_embed", lambda: None)
-    got = [run(["--page", f"{k}/{ss.SESSION_PAGES}"], module=mutant) for k in range(1, ss.SESSION_PAGES + 1)]
-    joined = "\n".join(got)
-    assert "I am the test agent." in joined, "the mutant must otherwise work"
-    assert missing(joined, lines[94:]) == lines[94:]
+    m = mutant(tmp_path, monkeypatch, "        auto_memory_main(*memory_page, hook_input)\n        return\n",
+               "        return\n")
+    got = [run(["--auto-memory-page", f"{k}/{ss.AUTO_MEMORY_PAGES}"], module=m)
+           for k in range(1, ss.AUTO_MEMORY_PAGES + 1)]
+    assert injected_lines("\n".join(got)) == []
+    assert "I am the test agent." in "\n".join(pages(run, ss.SESSION_PAGES)), "the rest must work"
+
+
+def test_control_overflow_drawn_from_the_context_pages_fails_the_no_room_test(orch, env, tmp_path, monkeypatch):
+    """A mutant that puts the auto-memory lines back into the context pages' budget, as #181 did."""
+    run, lines = orch
+    config, project = env
+    m = mutant(tmp_path, monkeypatch, "    preamble = handoff if page else \"\\n\\n\".join(",
+               "    preamble = \"\\n\\n\".join(")
+    got = overflow_free(lambda argv, source="startup": run(argv, source, module=m), config, project, lines)
+    assert got["none"] != got["588"]
+
+
+def test_control_a_silenced_cap_fails_the_cap_test(orch, env, tmp_path, monkeypatch):
+    run, _ = orch
+    config, project = env
+    write_index(config, project, fixed_lines(400, 249))
+    m = mutant(tmp_path, monkeypatch, '    if a.get("first_missing") is not None:\n', "    if False:\n")
+    monkeypatch.setattr(m, "AUTO_MEMORY_PAGES", 3)
+    rc, report = check(monkeypatch, module=m)
+    assert rc == 0 and "auto-memory cap was hit" not in report
+
+
+def test_control_a_last_page_without_the_pointer_fails_the_cap_test(env, tmp_path, monkeypatch):
+    config, project = env
+    write_index(config, project, fixed_lines(400, 249))
+    m = mutant(tmp_path, monkeypatch, "        if k == n and needed > n:\n", "        if False:\n")
+    got = m.auto_memory_parts({"cwd": str(project)}, 3)
+    assert not POINTER.search(got[-1])
 
 
 def test_control_without_the_overlap_the_exact_lines_test_fails(env, monkeypatch):

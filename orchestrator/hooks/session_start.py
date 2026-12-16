@@ -1101,31 +1101,29 @@ def check_mode() -> int:
     active = infer_active_projects(os.getcwd())
     if paged:
         handoff = handoff_block("compact", HANDOFF_MAX_UNITS)
-        overflow = auto_memory_block({})
-        preamble = "\n\n".join(p for p in (handoff, overflow) if p)
-        set_page_budget(SESSION_PAGES, preamble)
+        set_page_budget(SESSION_PAGES, handoff)
 
         def build() -> str:
             wrapped = f"<orchestrator-context>\n{assemble_context(active)}\n</orchestrator-context>"
-            return preamble + "\n\n" + wrapped if preamble else wrapped
+            return handoff + "\n\n" + wrapped if handoff else wrapped
         text = fit_to_pages(build, SESSION_PAGES)
         all_pages = split_pages(text)
+        memory_parts = auto_memory_parts({}, AUTO_MEMORY_PAGES)
     else:
         assemble_context(active)
     r = LAST_ASSEMBLY
+    a = LAST_AUTO_MEMORY if paged else {}
     if paged:
         print(f"pages           {len(all_pages)} of {SESSION_PAGES}, largest "
               f"{max(units(p) for p in all_pages):,} UTF-16 units (cap 10,000); handoff {units(handoff):,}")
-        a = LAST_AUTO_MEMORY
         if not a:
             print("auto memory     no index for this directory (or auto memory is off)")
         elif not a["cut_off"]:
             print(f"auto memory     {a['path']}: under Claude Code's load limit, nothing to add")
         else:
             print(f"auto memory     {a['path']}: Claude Code's limit falls at line {a['cut']} of {a['total']} "
-                  f"at the earliest; lines {a['start']}-{a['total']} added, {a['shown']} of {a['lines']} shown "
-                  f"({a['units']:,} units)"
-                  + ("" if a["shown"] == a["lines"] else "; the rest are named by line range in the file"))
+                  f"at the earliest; lines {a['start']}-{a['total']} added in {a['needed']} of "
+                  f"{AUTO_MEMORY_PAGES} auto-memory pages, largest {a['largest']:,} UTF-16 units")
     print(f"budget          {r['budget']:,} chars")
     share = f"{r['emitted']/r['budget']*100:.1f}%" if r["budget"] else "budget fitted to 0"
     print(f"emitted         {r['emitted']:,} ({share})  <- what actually reaches context")
@@ -1146,6 +1144,14 @@ def check_mode() -> int:
     if paged and len(all_pages) > SESSION_PAGES:
         print(f"\nFAIL: the session context needs {len(all_pages)} pages and only {SESSION_PAGES} are "
               "registered: the split would cut the end off.")
+        failed = True
+    if a.get("first_missing") is not None:
+        print(f"\nFAIL: the auto-memory cap was hit: the cut-off lines of {a['path']} need {a['needed']} "
+              f"pages and only {AUTO_MEMORY_PAGES} are registered (AUTO_MEMORY_PAGES), so lines "
+              f"{a['first_missing']}-{a['total']} are not in the session. The last page names them.")
+        failed = True
+    if paged and any(units(p) > PAGE_CHARS for p in memory_parts):
+        print(f"\nFAIL: an auto-memory page is over {PAGE_CHARS:,} UTF-16 units.")
         failed = True
     if r["missing_invariants"]:
         print(f"\nFAIL — {len(r['missing_invariants'])} binding rule(s) did not reach context:")
@@ -1361,9 +1367,10 @@ PAGE_SLACK = 1500          # headings, separators and notices the budget doesn't
 PAGE_SHARE_SECONDS = 30    # the pages of one SessionStart start within a second
 PAGE_SHARE_LOCK_SECONDS = 10
 PAGE_SHARE_KEEP_SECONDS = 600  # saved copies are reused within seconds; prune after ten minutes
-# The pages settings.fragment.json registers (--page k/7). Six held the handoff (at most two) and
-# at least four for identity, the user and the constitution; the seventh holds the lines Claude
-# Code cuts off its auto-memory index (AUTO_MEMORY_MAX_UNITS), so they take no room from the rest.
+# The context pages settings.fragment.json registers (--page k/7): the handoff (at most two) and the
+# rest for identity, the user, the constitution and the memory index. Six left 56 memory names out of
+# the index on Hearth's store (2026-12-16); seven lists all of them. The auto-memory lines have pages
+# of their own (AUTO_MEMORY_PAGES) and none of these.
 SESSION_PAGES = 7
 HANDOFF_MAX_UNITS = 2 * PAGE_CHARS   # the handoff takes at most two of the pages
 HANDOFF_TAIL_UNITS = PAGE_CHARS // 2  # of which the end of the file (PreCompact's recent tail)
@@ -1386,7 +1393,7 @@ def _fit(text: str, size: int) -> int:
     return len(text)
 
 
-def shared_page_text(session_id: str, source: str, n: int, build) -> str:
+def shared_page_text(session_id: str, source: str, n: int, build, kind: str = "context") -> str:
     """The text every page of one SessionStart splits. The key is the session, the event,
     the page count and the handoff's mtime (PreCompact rewrites it before every
     compaction); a saved copy older than PAGE_SHARE_SECONDS belongs to an earlier event
@@ -1396,7 +1403,10 @@ def shared_page_text(session_id: str, source: str, n: int, build) -> str:
     text = None
     try:
         handoff_mtime = HANDOFF_PATH.stat().st_mtime_ns if HANDOFF_PATH.exists() else 0
-        key = hashlib.sha256(f"{ORCHESTRATOR_DIR}|{session_id}|{source}|{n}|{handoff_mtime}".encode()).hexdigest()[:32]
+        # `kind` keeps the auto-memory parts apart from the context pages of the same event.
+        kind_key = "" if kind == "context" else f"|{kind}"
+        key = hashlib.sha256(f"{ORCHESTRATOR_DIR}|{session_id}|{source}|{n}|{handoff_mtime}{kind_key}"
+                             .encode()).hexdigest()[:32]
         PAGE_SHARE_DIR.mkdir(mode=0o700, exist_ok=True)
         # The temp folder can be shared between users (Linux /tmp): use the folder only
         # when it is a real folder of this user that no one else can read or write.
@@ -1475,12 +1485,12 @@ def fit_to_pages(build, n: int) -> str:
     return text
 
 
-def parse_page_arg(argv: list[str]) -> tuple[int, int] | None:
-    """(k, n) from `--page k/n` or `--page=k/n`, or None when absent or malformed."""
+def parse_page_arg(argv: list[str], flag: str = "--page") -> tuple[int, int] | None:
+    """(k, n) from `--page k/n` or `--page=k/n` (or another flag's), or None when absent or malformed."""
     for i, arg in enumerate(argv):
-        if arg == "--page" and i + 1 < len(argv):
+        if arg == flag and i + 1 < len(argv):
             value = argv[i + 1]
-        elif arg.startswith("--page="):
+        elif arg.startswith(flag + "="):
             value = arg.split("=", 1)[1]
         else:
             continue
@@ -1548,9 +1558,9 @@ def page_wrapper(page: str, k: int, n: int) -> str:
 # MEMORY.md, whichever comes first, load at session start". A longer file gets the warning "Only
 # part of it was loaded: N of M lines were cut off, starting at line K", with the size limit shown
 # as "24.4KB", and lines K to M never reach the session. Memory and index files are never trimmed
-# to fit, so this hook loads those lines instead, from just before the cut, after the handoff and
-# before <orchestrator-context>: as many as fit in one page (AUTO_MEMORY_MAX_UNITS), and the file
-# and line range of any that don't.
+# to fit, so this hook loads every one of those lines instead, from just before the cut, in pages of
+# their own (--auto-memory-page k/n, AUTO_MEMORY_PAGES of them registered): they take no room from
+# the handoff, identity, the user, the constitution or the memory index in the --page pages.
 #
 # Measured on Claude Code 2.1.350 (2026-12-16): a 111-line index of 26,223 characters, reported as
 # "25.6KB (limit: 24.4KB)", lost lines 106 to 111. Line 106 is the first whole line ending past
@@ -1565,16 +1575,19 @@ def page_wrapper(page: str, k: int, n: int) -> str:
 AUTO_MEMORY_LIMIT_BYTES = 24_400
 AUTO_MEMORY_LIMIT_LINES = 200       # the docs' "first 200 lines"
 AUTO_MEMORY_OVERLAP_LINES = 3
-# The cut-off lines take at most one page. The settings fragment registers one more page than the
-# context needed before (SESSION_PAGES), so identity, the user and the constitution still get at
-# least four pages after a two-page handoff. Lines past this cap are named in the injected text by
-# line range in MEMORY.md, the way an over-long handoff names .handoff.md: never dropped silently.
-AUTO_MEMORY_MAX_UNITS = PAGE_CHARS
+# The pages settings.fragment.json registers for the cut-off lines (--auto-memory-page k/20), each
+# at most PAGE_CHARS UTF-16 units, the same margin under Claude Code's 10,000 cap as the context
+# pages. A page with nothing to carry prints nothing, so an index under Claude Code's limit costs no
+# context at all, only the processes. Sizing: Cairn's 588-line index loses 468 lines, about 208
+# characters each (the 120 lines Claude Code loads fill its 25,000), about 97,000 units in all,
+# which is 11 pages; 20 pages hold about 185,000 units, 875 such lines. An index that needs more
+# loads the first 20 pages, names the rest by line range on the last one, and fails --check.
+AUTO_MEMORY_PAGES = 20
 # Claude Code's managed (policy) settings file, which outranks every other settings file.
 AUTO_MEMORY_MANAGED_SETTINGS = (Path("/Library/Application Support/ClaudeCode/managed-settings.json")
                                 if sys.platform == "darwin" else Path("/etc/claude-code/managed-settings.json"))
 
-# What the last call to auto_memory_block() found, for --check and the tests. Counts and the
+# What the last call to auto_memory_parts() found, for --check and the tests. Counts and the
 # path only: MEMORY.md's lines go into the injected context (and the private page-share copy the
 # pages are cut from), never to stderr or a log.
 LAST_AUTO_MEMORY: dict = {}
@@ -1735,64 +1748,125 @@ def auto_memory_overflow(path: Path) -> dict | None:
     }
 
 
-def render_auto_memory(info: dict, max_units: int) -> tuple[str, int]:
-    """The injected block and how many of info["lines"] it shows. When they don't all fit in
-    max_units, it shows the first ones whole and ends by naming the file and the line range left
-    to read there."""
-    path, start, total = info["path"], info["start"], info["total"]
-    head = (f"<auto-memory-overflow>\n"
-            f"## AUTO-MEMORY INDEX: lines cut off by Claude Code's load limit\n"
-            f"Claude Code loads only the first {AUTO_MEMORY_LIMIT_LINES} lines or 25KB of its auto-memory "
-            f"index `{path}` ({total} lines, {info['bytes']:,} bytes) and cuts off the rest. MS4CC "
-            f"injects the lines past that limit below, as many as fit in one page; if any did not fit, "
-            f"the last line of this block names the range still to read in the file. This starts at line {start}, "
-            f"{AUTO_MEMORY_OVERLAP_LINES} lines before where the limit can first fall, so the first "
-            f"lines below may repeat the end of the part Claude Code loaded.\n")
-    tail = "\n</auto-memory-overflow>"
-    lines = info["lines"]
-    whole = head + "\n".join(lines) + tail
-    if units(whole) <= max_units:
-        return whole, len(lines)
+def render_auto_memory_parts(info: dict, n: int, size: int = PAGE_CHARS) -> tuple[list[str], dict]:
+    """info["lines"] as at most n parts of at most `size` UTF-16 units each, every line whole and in
+    order (a line longer than a part is split inside it), each part saying which file lines it
+    carries. When the lines need more than n parts, the n-th part ends by naming the file and the
+    line range that did not fit, and the stats say how many parts were needed."""
+    path, start, total, bytes_ = info["path"], info["start"], info["total"], info["bytes"]
 
-    def pointer(first: int, left: int) -> str:
-        return (f"\n[MS4CC: lines {first}-{total} of `{path}` (about {left:,} characters) did not fit "
-                f"in this hook's output and are not shown here. Read them in that file, from line "
-                f"{first}, before relying on what the index does or doesn't list.]")
-    room = max_units - units(head) - units(tail) - units(pointer(total, units("\n".join(lines))))
-    shown, used = 0, 0
-    for line in lines:
-        cost = units(line) + (1 if shown else 0)
-        if used + cost > room:
-            break
+    def opening(k: int, of: object) -> str:
+        return f'<auto-memory-overflow part="{k}/{of}">'
+    closing = "</auto-memory-overflow>"
+
+    def heading(k: int, of: object, a: object, b: object, needed: object) -> str:
+        if k > 1:
+            return f"_Auto-memory index `{path}`, continued: part {k} of {of}, lines {a}-{b}._"
+        short = (f" The index needs {needed} parts and only {of} are registered: the last part names "
+                 f"the lines that are NOT in this session." if needed != of else "")
+        return (f"## AUTO-MEMORY INDEX: lines cut off by Claude Code's load limit\n"
+                f"Claude Code loads only the first {AUTO_MEMORY_LIMIT_LINES} lines or 25KB of its auto-memory "
+                f"index `{path}` ({total} lines, {bytes_:,} bytes) and cuts off the rest. MS4CC injects "
+                f"every line past that limit, in {of} part(s), each naming its lines; this is part 1, "
+                f"lines {a}-{b}. It starts at line {start}, {AUTO_MEMORY_OVERLAP_LINES} lines before "
+                f"where the limit can first fall, so the first lines may repeat the end of the part "
+                f"Claude Code loaded.{short}")
+
+    def pointer(first: object, left: object) -> str:
+        return (f"[MS4CC: lines {first}-{total} of `{path}` (about {left:,} characters) are NOT in this "
+                f"session: the index needs more than the {n} auto-memory parts registered. Read them in "
+                f"that file, from line {first}, before relying on what the index does or doesn't list.]")
+
+    # Room for lines on part k, sized with the longest numbers the labels can hold.
+    big = 10 ** max(4, len(str(total)), len(str(n)))
+
+    def room(k: int) -> int:
+        frame = units(opening(big, big)) + units(heading(k, big, big, big, big + 1)) + units(closing) + 3
+        return size - frame - (units(pointer(big, big * 1000)) + 1 if k == n else 0)
+    piece = max(1, min(room(1), room(max(n, 2))))
+
+    segments: list[tuple[int, str]] = []  # (file line number, text), long lines cut into pieces
+    for i, line in enumerate(info["lines"]):
+        while units(line) > piece:
+            cut = _fit(line, piece)
+            segments.append((start + i, line[:cut]))
+            line = line[cut:]
+        segments.append((start + i, line))
+
+    parts: list[list[tuple[int, str]]] = []
+    cur: list[tuple[int, str]] = []
+    used = 0
+    for seg in segments:
+        cost = units(seg[1]) + (1 if cur else 0)
+        if cur and used + cost > room(len(parts) + 1):
+            parts.append(cur)
+            cur, used = [], 0
+            cost = units(seg[1])
+        cur.append(seg)
         used += cost
-        shown += 1
-    left = units("\n".join(lines[shown:]))
-    return head + "\n".join(lines[:shown]) + pointer(start + shown, left) + tail, shown
+    if cur:
+        parts.append(cur)
+
+    needed = len(parts)
+    shown = parts[:n]
+    out = []
+    for k, part in enumerate(shown, 1):
+        body = "\n".join(text for _, text in part)
+        if k == n and needed > n:
+            rest = [seg for p in parts[n:] for seg in p]
+            body += "\n" + pointer(rest[0][0], units("\n".join(text for _, text in rest)))
+        out.append(f"{opening(k, len(shown))}\n{heading(k, len(shown), part[0][0], part[-1][0], needed)}"
+                   f"\n\n{body}\n{closing}")
+    stats = {"parts": len(out), "needed": needed,
+             "first_missing": parts[n][0][0] if needed > n else None,
+             "largest": max((units(p) for p in out), default=0)}
+    return out, stats
 
 
-def auto_memory_block(hook_input: dict, max_units: int = AUTO_MEMORY_MAX_UNITS) -> str:
-    """The cut-off lines of this session's auto-memory index as a context block, "" when nothing
-    is cut off. Never raises: a failure here must not cost the session the rest of its context."""
+def auto_memory_parts(hook_input: dict, n: int = AUTO_MEMORY_PAGES) -> list[str]:
+    """The cut-off lines of this session's auto-memory index as at most n parts, [] when nothing is
+    cut off. Never raises: a failure here must not cost the session the rest of its context."""
     global LAST_AUTO_MEMORY
     LAST_AUTO_MEMORY = {}
     try:
         path = auto_memory_index(session_project_dir(hook_input))
         if path is None:
-            return ""
+            return []
         LAST_AUTO_MEMORY = {"path": path, "cut_off": False}
         info = auto_memory_overflow(path)
         if info is None:
-            return ""
-        block, shown = render_auto_memory(info, max_units)
+            return []
+        parts, st = render_auto_memory_parts(info, n)
         LAST_AUTO_MEMORY = {"path": path, "cut_off": True, "total": info["total"], "cut": info["cut"],
-                            "start": info["start"], "shown": shown, "lines": len(info["lines"]),
-                            "units": units(block)}
-        return block
+                            "start": info["start"], "lines": len(info["lines"]), "registered": n, **st}
+        if st["first_missing"] is not None:
+            print(f"[session_start] auto-memory index needs {st['needed']} parts, {n} registered: lines "
+                  f"{st['first_missing']}-{info['total']} are not in this session", file=sys.stderr)
+        return parts
     except Exception as e:  # noqa: BLE001
         # The type and the path only: an exception's text could quote the file.
         print(f"[session_start] auto-memory index not read ({type(e).__name__}); "
               "Claude Code's cut-off lines are not in this session's context", file=sys.stderr)
-        return ""
+        return []
+
+
+def auto_memory_main(k: int, n: int, hook_input: dict) -> None:
+    """`--auto-memory-page k/n`: print part k of the cut-off lines, or nothing when there is no part
+    k. The parts are built once per SessionStart and shared, like the context pages, so every
+    process splits the same read of MEMORY.md even if the file changes while they start."""
+    source = str(hook_input.get("source") or hook_input.get("matcher") or "").lower()
+
+    def build() -> str:
+        return json.dumps(auto_memory_parts(hook_input, n))
+    try:
+        parts = json.loads(shared_page_text(str(hook_input.get("session_id") or ""), source, n, build,
+                                            kind="auto-memory"))
+    except ValueError:
+        parts = json.loads(build())
+    if k > len(parts):
+        return  # nothing to carry
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                             "additionalContext": parts[k - 1]}}))
 
 
 def main():
@@ -1801,6 +1875,10 @@ def main():
     if "--check" in sys.argv:
         sys.exit(check_mode())
     hook_input = read_hook_input()
+    memory_page = parse_page_arg(sys.argv, "--auto-memory-page")
+    if memory_page:
+        auto_memory_main(*memory_page, hook_input)
+        return
     source = str(hook_input.get("source") or hook_input.get("matcher") or "").lower()
     cwd = os.getcwd()
     active_projects = infer_active_projects(cwd)
@@ -1808,9 +1886,11 @@ def main():
     page = parse_page_arg(sys.argv)
     takes_handoff = source in ("compact", "resume", "startup")
     handoff = handoff_block(source, HANDOFF_MAX_UNITS if page else None) if takes_handoff else ""
-    # The lines of Claude Code's auto-memory index that its load limit cuts off, "" when none
-    # are. They follow the handoff and come out of the page budget the same way.
-    preamble = "\n\n".join(p for p in (handoff, auto_memory_block(hook_input)) if p)
+    # The context pages never carry the auto-memory lines: those have their own pages
+    # (--auto-memory-page), so they cannot take room from anything here. Without --page (one block,
+    # no pages registered) the block carries all of them after the handoff.
+    preamble = handoff if page else "\n\n".join(
+        p for p in (handoff, *auto_memory_parts(hook_input, 10 ** 6)) if p)
     if page:
         set_page_budget(page[1], preamble)
 
@@ -1856,7 +1936,6 @@ def main():
         # (startup), or a --resume. All three benefit from the pre-boundary self's
         # "first action on resume" pointer; only the framing differs (see handoff_block).
         # `clear` is intentionally excluded: /clear means "give me a clean slate."
-        # The auto-memory lines follow it, on every source.
         if preamble:
             wrapped = preamble + "\n\n" + wrapped
         return wrapped
