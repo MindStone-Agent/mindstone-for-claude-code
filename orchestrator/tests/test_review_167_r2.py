@@ -167,10 +167,11 @@ def _live_rules(tmp_path, monkeypatch):
     import io
     from contextlib import redirect_stderr, redirect_stdout
     joined = []
-    for k in range(1, 7):
+    n = ss.SESSION_PAGES  # the pages the fragment registers, which --check measures
+    for k in range(1, n + 1):
         monkeypatch.setattr(ss, "PAGE_BUDGET", None)
         monkeypatch.setattr(ss, "NOW_OVERRIDE", None)
-        monkeypatch.setattr(sys, "argv", ["session_start.py", "--page", f"{k}/6"])
+        monkeypatch.setattr(sys, "argv", ["session_start.py", "--page", f"{k}/{n}"])
         monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(
             {"session_id": "s-check", "source": "compact", "hook_event_name": "SessionStart", "cwd": str(tmp_path)})))
         out = io.StringIO()
@@ -182,7 +183,7 @@ def _live_rules(tmp_path, monkeypatch):
             assert u16(page) <= 10_000
             joined.append(page)
     text = "\n".join(joined)
-    assert "did not fit in 6 parts" not in text
+    assert f"did not fit in {n} parts" not in text
     return len(set(re.findall(r"RULE(\d\d)", text)))
 
 
@@ -196,7 +197,10 @@ def test_paged_check_reports_what_a_live_compact_session_gets(tmp_path, monkeypa
 
 
 def test_paged_check_lists_every_failure(tmp_path, monkeypatch):
-    _store(tmp_path, monkeypatch, identity_paras=48, handoff_paras=60)
+    # Sized for six pages; each page registered past six takes about one page more of identity
+    # to fill, so the store still loses rules and the index.
+    extra = -(-(ss.SESSION_PAGES - 6) * ss.PAGE_CHARS // (len(PARA) + 2))
+    _store(tmp_path, monkeypatch, identity_paras=48 + extra, handoff_paras=60)
     rc, out = _check(monkeypatch)
     assert rc == 1
     assert "binding rule(s) did not reach context" in out and "the memory index did not load" in out, out
