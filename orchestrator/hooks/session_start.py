@@ -1548,8 +1548,9 @@ def page_wrapper(page: str, k: int, n: int) -> str:
 # MEMORY.md, whichever comes first, load at session start". A longer file gets the warning "Only
 # part of it was loaded: N of M lines were cut off, starting at line K", with the size limit shown
 # as "24.4KB", and lines K to M never reach the session. Memory and index files are never trimmed
-# to fit, so this hook loads the rest instead: every line from just before the cut to the end of
-# the file goes into the context, after the handoff and before <orchestrator-context>.
+# to fit, so this hook loads those lines instead, from just before the cut, after the handoff and
+# before <orchestrator-context>: as many as fit in one page (AUTO_MEMORY_MAX_UNITS), and the file
+# and line range of any that don't.
 #
 # Measured on Claude Code 2.1.350 (2026-12-16): a 111-line index of 26,223 characters, reported as
 # "25.6KB (limit: 24.4KB)", lost lines 106 to 111. Line 106 is the first whole line ending past
@@ -1616,16 +1617,54 @@ def repo_root(start: Path) -> Path | None:
     return None
 
 
+CC_NAME_MAX = 200  # Claude Code cuts a longer folder name to this and appends a hash of the path
+_BASE36 = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def _cc_sanitize(path: str) -> str:
+    """Claude Code's folder name for a path under <config dir>/projects. Every UTF-16 code unit
+    that is not [A-Za-z0-9] becomes "-", so a character outside the BMP (two units) becomes "--":
+    /Users/alice/my.app -> -Users-alice-my-app. A name over CC_NAME_MAX characters is cut to
+    CC_NAME_MAX and gets "-" plus abs(h) in base 36 appended, where h is the 31-multiplier string
+    hash over the path's UTF-16 units in signed 32-bit arithmetic (JavaScript's `h = (h << 5) - h
+    + c | 0`)."""
+    raw = path.encode("utf-16-le")
+    code_units = [int.from_bytes(raw[i:i + 2], "little") for i in range(0, len(raw), 2)]
+    name = "".join(chr(u) if u < 128 and chr(u).isalnum() else "-" for u in code_units)
+    if len(name) <= CC_NAME_MAX:
+        return name
+    h = 0
+    for u in code_units:
+        h = (31 * h + u) & 0xFFFFFFFF
+    h = abs(h - (1 << 32) if h & 0x80000000 else h)
+    digits = ""
+    while True:
+        h, r = divmod(h, 36)
+        digits = _BASE36[r] + digits
+        if not h:
+            break
+    return f"{name[:CC_NAME_MAX]}-{digits}"
+
+
 def project_dir_names(root: Path) -> list[str]:
-    """Claude Code's folder name for a project path under <config dir>/projects: every character
-    that is not a letter or a digit becomes "-" (/Users/alice/my.app -> -Users-alice-my-app), as
-    runbooks/context_report.py derives it. The folders on a real install only show "/" -> "-", so
-    the slash-only spelling is tried second."""
+    """The folder names to look for under <config dir>/projects: Claude Code's (_cc_sanitize),
+    then the slash-only spelling (/ -> -) when it differs and is no longer than Claude Code's cap.
+    The folders on this install only show "/" -> "-", so both spellings agree there."""
     s = str(root)
-    names = [re.sub(r"[^A-Za-z0-9]", "-", s)]
-    if s.replace("/", "-") not in names:
-        names.append(s.replace("/", "-"))
+    names = [_cc_sanitize(s)]
+    slash = s.replace("/", "-")
+    if slash not in names and len(slash) <= CC_NAME_MAX:
+        names.append(slash)
     return names
+
+
+def _is_file(path: Path) -> bool:
+    """Path.is_file() that answers False instead of raising (a name too long for the file system,
+    a NUL byte), so a lookup never puts a path in an exception, or an exception on stderr."""
+    try:
+        return path.is_file()
+    except (OSError, ValueError):
+        return False
 
 
 def _claude_setting(key: str, project: Path, config: Path):
@@ -1650,18 +1689,23 @@ def auto_memory_index(project: Path) -> Path | None:
     config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
     if _claude_setting("autoMemoryEnabled", project, config) is False:
         return None
+    named = os.environ.get("CLAUDE_CODE_PROJECT_DIR_NAME", "").strip()
+    if named and os.environ.get("CLAUDE_CONFIG_DIR") and "/" not in named and named not in (".", ".."):
+        names = [named]
+    else:
+        names = project_dir_names(repo_root(project) or project)
+    default = [config / "projects" / n / "memory" / "MEMORY.md" for n in names]
     custom = _claude_setting("autoMemoryDirectory", project, config)
     if isinstance(custom, str) and custom.strip():
-        folder = Path(custom.strip()).expanduser()  # the docs allow an absolute path or ~/...
-        candidates = [folder / "MEMORY.md"] if folder.is_absolute() else []
+        # The docs allow an absolute path or one starting "~/". Claude Code ignores any other
+        # value and uses the default folder, so that is what is read here too.
+        c = custom.strip()
+        folder = (Path.home() / c[2:]) if c.startswith("~/") else Path(c)
+        candidates = ([folder / "MEMORY.md"] if folder.is_absolute() and len(c) >= 3 and "\x00" not in c
+                      else default)
     else:
-        named = os.environ.get("CLAUDE_CODE_PROJECT_DIR_NAME", "").strip()
-        if named and os.environ.get("CLAUDE_CONFIG_DIR") and "/" not in named and named not in (".", ".."):
-            names = [named]
-        else:
-            names = project_dir_names(repo_root(project) or project)
-        candidates = [config / "projects" / n / "memory" / "MEMORY.md" for n in names]
-    return next((p for p in candidates if p.is_file()), None)
+        candidates = default
+    return next((p for p in candidates if _is_file(p)), None)
 
 
 def auto_memory_overflow(path: Path) -> dict | None:
@@ -1700,7 +1744,8 @@ def render_auto_memory(info: dict, max_units: int) -> tuple[str, int]:
             f"## AUTO-MEMORY INDEX: lines cut off by Claude Code's load limit\n"
             f"Claude Code loads only the first {AUTO_MEMORY_LIMIT_LINES} lines or 25KB of its auto-memory "
             f"index `{path}` ({total} lines, {info['bytes']:,} bytes) and cuts off the rest. MS4CC "
-            f"injects the rest here, so no line of the index is lost. This starts at line {start}, "
+            f"injects the lines past that limit below, as many as fit in one page; if any did not fit, "
+            f"the last line of this block names the range still to read in the file. This starts at line {start}, "
             f"{AUTO_MEMORY_OVERLAP_LINES} lines before where the limit can first fall, so the first "
             f"lines below may repeat the end of the part Claude Code loaded.\n")
     tail = "\n</auto-memory-overflow>"

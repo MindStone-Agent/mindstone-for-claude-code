@@ -285,13 +285,17 @@ admits no narrative body.
 `<config dir>/projects/<project>/memory/MEMORY.md`, into every session, but only "the first 200
 lines or 25KB, whichever comes first" (its memory docs), and warns that the rest "were cut off".
 Hearth's index had reached 26,712 bytes in 112 lines, so lines 106 to 112 never reached a
-session. Memory and index files are never trimmed to fit, so SessionStart loads the rest
+session. Memory and index files are never trimmed to fit, so SessionStart loads the lines Claude
+Code cuts off, up to one page, and names the file and line range of any remainder
 (`auto_memory_block`):
 
 - **Which file.** The folder Claude Code uses: `autoMemoryDirectory` when a settings file sets it
-  (managed, project-local, project, then user settings), else `CLAUDE_CODE_PROJECT_DIR_NAME` beside
-  `CLAUDE_CONFIG_DIR`, else the project's path with every character that is not a letter or a digit
-  replaced by `-` (the real folders show `/Users/name` as `-Users-name`). The project is the git
+  to an absolute path or one starting `~/` (managed, project-local, project, then user settings;
+  Claude Code ignores any other value, and so does the hook), else `CLAUDE_CODE_PROJECT_DIR_NAME`
+  beside `CLAUDE_CONFIG_DIR`, else the project's path with every UTF-16 code unit that is not a
+  letter or a digit replaced by `-` (`_cc_sanitize`; the real folders show `/Users/name` as
+  `-Users-name`). A name over 200 characters is cut to 200 and gets `-` and a base-36 hash of the
+  path appended, as Claude Code does. The project is the git
   checkout the session started in (`CLAUDE_PROJECT_DIR`, else the hook input's `cwd`), a linked
   worktree resolving to its main checkout, since Claude Code shares one index across worktrees;
   outside git it is the directory itself. Nothing is added when auto memory is off
@@ -300,7 +304,11 @@ session. Memory and index files are never trimmed to fit, so SessionStart loads 
   lost lines 106 to 111, and line 106 is the first whole line ending past 25,000 characters
   ("24.4KB" in its warning is 25,000 / 1024). The hook cuts earlier, never later: at 24,400 UTF-8
   bytes (never fewer than Claude Code's characters) or line 201, at whole lines, and starts three
-  lines before that. A repeated line costs a little room; a missing one is the defect.
+  lines before that. A repeated line costs a little room; a missing one is the defect. Claude Code
+  counts the index after removing its YAML frontmatter (and <!-- --> comments, and leading and
+  trailing whitespace), and numbers lines from that body; the hook counts the whole file and
+  numbers file lines, so its cut is earlier still and its line numbers can be higher than the ones
+  in Claude Code's warning by the frontmatter's length.
 - **Where it goes.** After the handoff, before `<orchestrator-context>`, under a heading that says
   Claude Code's limit cut these lines off and names the file. It takes at most one page
   (`AUTO_MEMORY_MAX_UNITS`); past that it shows the first lines whole and names the line range left

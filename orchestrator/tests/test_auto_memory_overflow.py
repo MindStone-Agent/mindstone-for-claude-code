@@ -1,10 +1,11 @@
 """Claude Code loads only the start of its auto-memory index (the first 200 lines or 25KB of
 <config dir>/projects/<project>/memory/MEMORY.md) and cuts off the rest. SessionStart puts the
-lines past that cut into the session's context, starting a few lines early, so no line of the
-index is lost and none is trimmed from the file."""
+lines past that cut into the session's context, starting a few lines early, as many as fit in one
+page, and names the file and line range of any that don't. Nothing is trimmed from the file."""
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import io
 import json
@@ -252,6 +253,49 @@ def test_the_folder_name_replaces_every_non_alphanumeric():
     assert ss.project_dir_names(Path("/Users/alice/my.app_v2")) == ["-Users-alice-my-app-v2", "-Users-alice-my.app_v2"]
 
 
+# Expected names from the rule as the review states it, run in JavaScript (node 2026-12-16):
+#   s = p.replace(/[^a-zA-Z0-9]/g, '-'); if (s.length <= 200) return s;
+#   let h = 0; for (...) { h = (h << 5) - h + p.charCodeAt(i); h |= 0 }
+#   return s.slice(0, 200) + '-' + Math.abs(h).toString(36)
+LONG_DEEP = "/srv/" + "deep/" * 40 + "project"             # 212 UTF-16 units
+LONG_EMOJI = "/srv/" + "x\U0001F600y/" * 40 + "end"        # 208 UTF-16 units, 168 characters
+
+
+@pytest.mark.parametrize("path,want", [
+    ("/tmp/a\U0001F600b/\u00e9", "-tmp-a--b--"),            # outside the BMP: two units, "--"
+    ("/" + "a" * 199, "-" + "a" * 199),                       # 200: not cut
+    ("/" + "a" * 200, "-" + "a" * 199 + "-b6ymvl"),           # 201: cut to 200, hash appended
+    (LONG_DEEP, re.sub(r"[^A-Za-z0-9]", "-", LONG_DEEP)[:200] + "-5bws1e"),
+    (LONG_EMOJI, "".join("--" if ord(c) > 0xFFFF else (c if c.isascii() and c.isalnum() else "-")
+                         for c in LONG_EMOJI)[:200] + "-pozcxg"),
+])
+def test_the_folder_name_is_claude_codes(path, want):
+    assert ss._cc_sanitize(path) == want
+
+
+def test_a_long_project_path_finds_the_hashed_folder(env):
+    config, _ = env
+    project = Path(LONG_DEEP)
+    want = config / "projects" / (re.sub(r"[^A-Za-z0-9]", "-", LONG_DEEP)[:200] + "-5bws1e") / "memory" / "MEMORY.md"
+    want.parent.mkdir(parents=True)
+    lines = fixed_lines(120, 249)
+    want.write_text("\n".join(lines) + "\n")
+    assert ss.auto_memory_index(project) == want
+    assert injected_lines(ss.auto_memory_block({"cwd": str(project)})) == lines[94:]
+
+
+def test_a_lookup_error_never_reaches_stderr(env, monkeypatch, capsys):
+    """A name too long for the file system makes stat raise with the path in the message: the
+    lookup treats it as no file, and nothing is printed."""
+    _, project = env
+
+    def too_long(self):
+        raise OSError(errno.ENAMETOOLONG, "File name too long", str(self))
+    monkeypatch.setattr(Path, "is_file", too_long)
+    assert block_for(project) == ""
+    assert capsys.readouterr().err == ""
+
+
 def test_the_slash_only_spelling_is_found_too(env):
     config, project = env
     path = config / "projects" / str(project).replace("/", "-") / "memory" / "MEMORY.md"
@@ -310,9 +354,10 @@ def test_auto_memory_turned_off_adds_nothing(env, monkeypatch):
     assert block_for(project), "local settings outrank the user's"
 
 
-def test_an_auto_memory_directory_setting_is_followed(env, tmp_path):
+def test_an_auto_memory_directory_setting_is_followed(env, tmp_path, monkeypatch):
     config, project = env
-    write_index(config, project, fixed_lines(130, 249))  # the default folder: not what loads
+    default_lines = fixed_lines(125, 249)  # 31 lines past the cut: they fit the block's page
+    default = write_index(config, project, default_lines)  # the default folder: not what loads
     custom = tmp_path / "custom-memory"
     custom.mkdir()
     lines = fixed_lines(120, 249)
@@ -320,8 +365,15 @@ def test_an_auto_memory_directory_setting_is_followed(env, tmp_path):
     (config / "settings.json").write_text(json.dumps({"autoMemoryDirectory": str(custom)}))
     assert ss.auto_memory_index(project) == custom / "MEMORY.md"
     assert injected_lines(block_for(project)) == lines[94:]
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (config / "settings.json").write_text(json.dumps({"autoMemoryDirectory": "~/custom-memory"}))
+    assert ss.auto_memory_index(project) == custom / "MEMORY.md"
+    # Claude Code ignores a value that is not absolute or "~/...", and uses the default folder.
+    for ignored in ("relative/dir", "~", "~/", "~user/x"):
+        (config / "settings.json").write_text(json.dumps({"autoMemoryDirectory": ignored}))
+        assert ss.auto_memory_index(project) == default, ignored
     (config / "settings.json").write_text(json.dumps({"autoMemoryDirectory": "relative/dir"}))
-    assert block_for(project) == "", "the docs allow only an absolute path or ~/"
+    assert injected_lines(block_for(project)) == default_lines[94:]
 
 
 def test_a_named_project_folder_is_used_beside_a_config_dir(env, monkeypatch):
@@ -334,6 +386,14 @@ def test_a_named_project_folder_is_used_beside_a_config_dir(env, monkeypatch):
     assert ss.auto_memory_index(project) == named
     monkeypatch.setenv("CLAUDE_CODE_PROJECT_DIR_NAME", "../escape")
     assert ss.auto_memory_index(project) is None
+
+
+def test_the_fragment_registers_exactly_session_pages_pages():
+    text = (HOOKS.parent / "settings.fragment.json").read_text(encoding="utf-8")
+    pages = re.findall(r"session_start\.py --page (\d+)/(\d+)", text)
+    n = ss.SESSION_PAGES
+    assert sorted(int(k) for k, _ in pages) == list(range(1, n + 1)), pages
+    assert {int(m) for _, m in pages} == {n}, pages
 
 
 # ---------------------------------------------------------------- the cap
