@@ -232,14 +232,34 @@ if merge_real_off "$TMP/r1.json" > "$TMP/r3.json" 2> "$TMP/er3" && merge_real_of
   assert "real fragment, Fleet turned off: the user's statusLine comes back exactly" \
     "$(jq -cS '.statusLine' "$TMP/r3.json")" "$(jq -cS '.statusLine' "$TMP/sl_user.json")"
   assert "real fragment, Fleet off from the start: no statusLine" "$(jq 'has("statusLine")' "$TMP/r4.json")" "false"
-  # SessionStart is registered once per page (--page k/6), each under the hook context cap.
-  for k in 1 2 3 4 5 6; do
-    assert "real fragment, Fleet off: SessionStart page $k/6 merged once" \
-      "$(count_cmd "$TMP/r4.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py --page $k/6")" "1"
+  # SessionStart is registered once per page (--page k/7), each under the hook context cap.
+  for k in 1 2 3 4 5 6 7; do
+    assert "real fragment, Fleet off: SessionStart page $k/7 merged once" \
+      "$(count_cmd "$TMP/r4.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py --page $k/7")" "1"
   done
+
   assert "real fragment: no unpaged SessionStart entry left" \
     "$(count_cmd "$TMP/r4.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py")" "0"
 else bad "real fragment Fleet-off merge failed: $(cat "$TMP/er3")"; fi
+# An install from before the seventh page has --page k/6 entries: the merge replaces them, and
+# keeps a foreign SessionStart hook beside them.
+jq -n --arg orch "$ORCH" '{hooks: {SessionStart: [{matcher: "*", hooks: (
+    [range(1; 7) | {type: "command", command: "\($orch)/.venv/bin/python \($orch)/hooks/session_start.py --page \(.)/6"}]
+    + [{type: "command", command: "echo foreign-start"}])}]}}' > "$TMP/six_pages.json"
+if merge_real_off "$TMP/six_pages.json" > "$TMP/r5.json" 2> "$TMP/er5"; then
+  for k in 1 2 3 4 5 6; do
+    assert "upgrade from six pages: the old settings had --page $k/6 (so its removal is not vacuous)" \
+      "$(count_cmd "$TMP/six_pages.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py --page $k/6")" "1"
+    assert "upgrade from six pages: --page $k/6 removed" \
+      "$(count_cmd "$TMP/r5.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py --page $k/6")" "0"
+  done
+  for k in 1 2 3 4 5 6 7; do
+    assert "upgrade from six pages: --page $k/7 merged once" \
+      "$(count_cmd "$TMP/r5.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py --page $k/7")" "1"
+  done
+  assert "upgrade from six pages: the foreign SessionStart hook is kept" \
+    "$(count_cmd "$TMP/r5.json" "echo foreign-start")" "1"
+else bad "six-page upgrade merge failed: $(cat "$TMP/er5")"; fi
 assert "no fleet argument at all means off (an older bootstrap never installs it)" \
   "$(jq --arg orch "$ORCH" --slurpfile frag "$TMP/real_frag.json" -f "$FILTER" "$TMP/empty.json" | jq 'has("statusLine")')" "false"
 

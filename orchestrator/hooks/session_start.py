@@ -6,6 +6,7 @@ Runs at every Claude Code session start. Injects:
   2. Memory files flagged `critical: true` or `evergreen: true`
   3. Top-N weighted project memories routed by the current working directory
   4. A recent LOG.md tail for session-to-session continuity
+  5. The lines of Claude Code's own auto-memory index (MEMORY.md) that its load limit cuts off
 
 If IDENTITY.md doesn't exist, treats it as first-run: emits an onboarding
 invitation pointing the new orchestrator at onboarding/.
@@ -1100,11 +1101,13 @@ def check_mode() -> int:
     active = infer_active_projects(os.getcwd())
     if paged:
         handoff = handoff_block("compact", HANDOFF_MAX_UNITS)
-        set_page_budget(SESSION_PAGES, handoff)
+        overflow = auto_memory_block({})
+        preamble = "\n\n".join(p for p in (handoff, overflow) if p)
+        set_page_budget(SESSION_PAGES, preamble)
 
         def build() -> str:
             wrapped = f"<orchestrator-context>\n{assemble_context(active)}\n</orchestrator-context>"
-            return handoff + "\n\n" + wrapped if handoff else wrapped
+            return preamble + "\n\n" + wrapped if preamble else wrapped
         text = fit_to_pages(build, SESSION_PAGES)
         all_pages = split_pages(text)
     else:
@@ -1113,6 +1116,16 @@ def check_mode() -> int:
     if paged:
         print(f"pages           {len(all_pages)} of {SESSION_PAGES}, largest "
               f"{max(units(p) for p in all_pages):,} UTF-16 units (cap 10,000); handoff {units(handoff):,}")
+        a = LAST_AUTO_MEMORY
+        if not a:
+            print("auto memory     no index for this directory (or auto memory is off)")
+        elif not a["cut_off"]:
+            print(f"auto memory     {a['path']}: under Claude Code's load limit, nothing to add")
+        else:
+            print(f"auto memory     {a['path']}: Claude Code's limit falls at line {a['cut']} of {a['total']} "
+                  f"at the earliest; lines {a['start']}-{a['total']} added, {a['shown']} of {a['lines']} shown "
+                  f"({a['units']:,} units)"
+                  + ("" if a["shown"] == a["lines"] else "; the rest are named by line range in the file"))
     print(f"budget          {r['budget']:,} chars")
     share = f"{r['emitted']/r['budget']*100:.1f}%" if r["budget"] else "budget fitted to 0"
     print(f"emitted         {r['emitted']:,} ({share})  <- what actually reaches context")
@@ -1348,7 +1361,10 @@ PAGE_SLACK = 1500          # headings, separators and notices the budget doesn't
 PAGE_SHARE_SECONDS = 30    # the pages of one SessionStart start within a second
 PAGE_SHARE_LOCK_SECONDS = 10
 PAGE_SHARE_KEEP_SECONDS = 600  # saved copies are reused within seconds; prune after ten minutes
-SESSION_PAGES = 6          # the pages settings.fragment.json registers (--page k/6)
+# The pages settings.fragment.json registers (--page k/7). Six held the handoff (at most two) and
+# at least four for identity, the user and the constitution; the seventh holds the lines Claude
+# Code cuts off its auto-memory index (AUTO_MEMORY_MAX_UNITS), so they take no room from the rest.
+SESSION_PAGES = 7
 HANDOFF_MAX_UNITS = 2 * PAGE_CHARS   # the handoff takes at most two of the pages
 HANDOFF_TAIL_UNITS = PAGE_CHARS // 2  # of which the end of the file (PreCompact's recent tail)
 RECENT_TAIL_MARKER = "## RECENT TAIL (since rich handoff)"  # = pre_compact.RECENT_TAIL_MARKER (a test pins it)
@@ -1524,6 +1540,216 @@ def page_wrapper(page: str, k: int, n: int) -> str:
             "</session-context>")
 
 
+# ---------------------------------------------------------------------------
+# Claude Code's auto-memory index: the lines it cuts off
+# ---------------------------------------------------------------------------
+# Claude Code loads its own auto-memory index, <config dir>/projects/<project>/memory/MEMORY.md,
+# into every session, but only the start of it. Its memory docs: "the first 200 lines or 25KB of
+# MEMORY.md, whichever comes first, load at session start". A longer file gets the warning "Only
+# part of it was loaded: N of M lines were cut off, starting at line K", with the size limit shown
+# as "24.4KB", and lines K to M never reach the session. Memory and index files are never trimmed
+# to fit, so this hook loads the rest instead: every line from just before the cut to the end of
+# the file goes into the context, after the handoff and before <orchestrator-context>.
+#
+# Measured on Claude Code 2.1.350 (2026-12-16): a 111-line index of 26,223 characters, reported as
+# "25.6KB (limit: 24.4KB)", lost lines 106 to 111. Line 106 is the first whole line ending past
+# 25,000 characters, and 24.4KB is 25,000 / 1024. Counted in UTF-8 bytes, line 105 of that file
+# already ends past 25,000 and it was loaded, so Claude Code counts characters, not bytes.
+#
+# The cut here is never later than Claude Code's. The limit is 24,400 ("24.4KB" read as decimal,
+# under 25,000 however it is read), counted in UTF-8 bytes (never fewer than the characters or
+# UTF-16 units Claude Code counts), at whole lines. The injection then starts
+# AUTO_MEMORY_OVERLAP_LINES lines earlier still: a line seen twice costs a little room, a line
+# never seen is what this exists to prevent.
+AUTO_MEMORY_LIMIT_BYTES = 24_400
+AUTO_MEMORY_LIMIT_LINES = 200       # the docs' "first 200 lines"
+AUTO_MEMORY_OVERLAP_LINES = 3
+# The cut-off lines take at most one page. The settings fragment registers one more page than the
+# context needed before (SESSION_PAGES), so identity, the user and the constitution still get at
+# least four pages after a two-page handoff. Lines past this cap are named in the injected text by
+# line range in MEMORY.md, the way an over-long handoff names .handoff.md: never dropped silently.
+AUTO_MEMORY_MAX_UNITS = PAGE_CHARS
+# Claude Code's managed (policy) settings file, which outranks every other settings file.
+AUTO_MEMORY_MANAGED_SETTINGS = (Path("/Library/Application Support/ClaudeCode/managed-settings.json")
+                                if sys.platform == "darwin" else Path("/etc/claude-code/managed-settings.json"))
+
+# What the last call to auto_memory_block() found, for --check and the tests. Counts and the
+# path only: MEMORY.md's lines go into the injected context (and the private page-share copy the
+# pages are cut from), never to stderr or a log.
+LAST_AUTO_MEMORY: dict = {}
+
+
+def session_project_dir(hook_input: dict) -> Path:
+    """Where the session started, which is what Claude Code keys the auto-memory folder on:
+    CLAUDE_PROJECT_DIR (Claude Code sets it for hooks), else the hook input's cwd, else ours."""
+    for value in (os.environ.get("CLAUDE_PROJECT_DIR"), hook_input.get("cwd")):
+        if isinstance(value, str) and value.strip():
+            return Path(value.strip())
+    return Path(os.getcwd())
+
+
+def repo_root(start: Path) -> Path | None:
+    """The git checkout `start` is in, None outside one. A linked worktree resolves to its main
+    checkout, since Claude Code shares one auto-memory folder across a repository's worktrees."""
+    try:
+        start = Path(os.path.abspath(start))
+        for d in (start, *start.parents):
+            dotgit = d / ".git"
+            if dotgit.is_dir():
+                return d
+            if not dotgit.is_file():
+                continue
+            line = dotgit.read_text(encoding="utf-8", errors="replace").strip()
+            if not line.startswith("gitdir:"):
+                return d
+            gitdir = Path(line[len("gitdir:"):].strip())
+            gitdir = gitdir if gitdir.is_absolute() else d / gitdir
+            commondir = gitdir / "commondir"  # present in a linked worktree, not in a submodule
+            if commondir.is_file():
+                common = Path(commondir.read_text(encoding="utf-8", errors="replace").strip())
+                common = (common if common.is_absolute() else gitdir / common).resolve()
+                if common.name == ".git":
+                    return common.parent
+            return d
+    except OSError:
+        return None
+    return None
+
+
+def project_dir_names(root: Path) -> list[str]:
+    """Claude Code's folder name for a project path under <config dir>/projects: every character
+    that is not a letter or a digit becomes "-" (/Users/alice/my.app -> -Users-alice-my-app), as
+    runbooks/context_report.py derives it. The folders on a real install only show "/" -> "-", so
+    the slash-only spelling is tried second."""
+    s = str(root)
+    names = [re.sub(r"[^A-Za-z0-9]", "-", s)]
+    if s.replace("/", "-") not in names:
+        names.append(s.replace("/", "-"))
+    return names
+
+
+def _claude_setting(key: str, project: Path, config: Path):
+    """`key` from Claude Code's settings files, highest precedence first: managed policy, the
+    project's local and shared settings, the user's. None when no readable file sets it."""
+    for f in (AUTO_MEMORY_MANAGED_SETTINGS, project / ".claude" / "settings.local.json",
+              project / ".claude" / "settings.json", config / "settings.json"):
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and key in data:
+            return data[key]
+    return None
+
+
+def auto_memory_index(project: Path) -> Path | None:
+    """The MEMORY.md Claude Code loads for a session started in `project`, or None when auto
+    memory is off or the file isn't there."""
+    if os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "").strip().lower() in ("1", "true", "yes", "on"):
+        return None
+    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
+    if _claude_setting("autoMemoryEnabled", project, config) is False:
+        return None
+    custom = _claude_setting("autoMemoryDirectory", project, config)
+    if isinstance(custom, str) and custom.strip():
+        folder = Path(custom.strip()).expanduser()  # the docs allow an absolute path or ~/...
+        candidates = [folder / "MEMORY.md"] if folder.is_absolute() else []
+    else:
+        named = os.environ.get("CLAUDE_CODE_PROJECT_DIR_NAME", "").strip()
+        if named and os.environ.get("CLAUDE_CONFIG_DIR") and "/" not in named and named not in (".", ".."):
+            names = [named]
+        else:
+            names = project_dir_names(repo_root(project) or project)
+        candidates = [config / "projects" / n / "memory" / "MEMORY.md" for n in names]
+    return next((p for p in candidates if p.is_file()), None)
+
+
+def auto_memory_overflow(path: Path) -> dict | None:
+    """The lines of `path` past Claude Code's load limit, from AUTO_MEMORY_OVERLAP_LINES before the
+    (conservative) cut to the end, or None when the whole file loads. Lines are cut on "\\n" and
+    decoded as UTF-8 with any invalid byte replaced (U+FFFD); the limit counts the raw bytes."""
+    data = path.read_bytes()
+    lines = data.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()  # the newline that ends the file does not start a line
+    cut, used = len(lines), 0
+    for i, line in enumerate(lines):
+        used += len(line) + 1
+        if i >= AUTO_MEMORY_LIMIT_LINES or used > AUTO_MEMORY_LIMIT_BYTES:
+            cut = i
+            break
+    if cut >= len(lines):
+        return None
+    start = max(0, cut - AUTO_MEMORY_OVERLAP_LINES)
+    return {
+        "path": path,
+        "bytes": len(data),
+        "total": len(lines),
+        "cut": cut + 1,      # 1-based: the first line this hook takes Claude Code not to load
+        "start": start + 1,  # 1-based: the first line injected
+        "lines": [l.rstrip(b"\r").decode("utf-8", errors="replace") for l in lines[start:]],
+    }
+
+
+def render_auto_memory(info: dict, max_units: int) -> tuple[str, int]:
+    """The injected block and how many of info["lines"] it shows. When they don't all fit in
+    max_units, it shows the first ones whole and ends by naming the file and the line range left
+    to read there."""
+    path, start, total = info["path"], info["start"], info["total"]
+    head = (f"<auto-memory-overflow>\n"
+            f"## AUTO-MEMORY INDEX: lines cut off by Claude Code's load limit\n"
+            f"Claude Code loads only the first {AUTO_MEMORY_LIMIT_LINES} lines or 25KB of its auto-memory "
+            f"index `{path}` ({total} lines, {info['bytes']:,} bytes) and cuts off the rest. MS4CC "
+            f"injects the rest here, so no line of the index is lost. This starts at line {start}, "
+            f"{AUTO_MEMORY_OVERLAP_LINES} lines before where the limit can first fall, so the first "
+            f"lines below may repeat the end of the part Claude Code loaded.\n")
+    tail = "\n</auto-memory-overflow>"
+    lines = info["lines"]
+    whole = head + "\n".join(lines) + tail
+    if units(whole) <= max_units:
+        return whole, len(lines)
+
+    def pointer(first: int, left: int) -> str:
+        return (f"\n[MS4CC: lines {first}-{total} of `{path}` (about {left:,} characters) did not fit "
+                f"in this hook's output and are not shown here. Read them in that file, from line "
+                f"{first}, before relying on what the index does or doesn't list.]")
+    room = max_units - units(head) - units(tail) - units(pointer(total, units("\n".join(lines))))
+    shown, used = 0, 0
+    for line in lines:
+        cost = units(line) + (1 if shown else 0)
+        if used + cost > room:
+            break
+        used += cost
+        shown += 1
+    left = units("\n".join(lines[shown:]))
+    return head + "\n".join(lines[:shown]) + pointer(start + shown, left) + tail, shown
+
+
+def auto_memory_block(hook_input: dict, max_units: int = AUTO_MEMORY_MAX_UNITS) -> str:
+    """The cut-off lines of this session's auto-memory index as a context block, "" when nothing
+    is cut off. Never raises: a failure here must not cost the session the rest of its context."""
+    global LAST_AUTO_MEMORY
+    LAST_AUTO_MEMORY = {}
+    try:
+        path = auto_memory_index(session_project_dir(hook_input))
+        if path is None:
+            return ""
+        LAST_AUTO_MEMORY = {"path": path, "cut_off": False}
+        info = auto_memory_overflow(path)
+        if info is None:
+            return ""
+        block, shown = render_auto_memory(info, max_units)
+        LAST_AUTO_MEMORY = {"path": path, "cut_off": True, "total": info["total"], "cut": info["cut"],
+                            "start": info["start"], "shown": shown, "lines": len(info["lines"]),
+                            "units": units(block)}
+        return block
+    except Exception as e:  # noqa: BLE001
+        # The type and the path only: an exception's text could quote the file.
+        print(f"[session_start] auto-memory index not read ({type(e).__name__}); "
+              "Claude Code's cut-off lines are not in this session's context", file=sys.stderr)
+        return ""
+
+
 def main():
     if "--self-test" in sys.argv:
         sys.exit(_self_test())
@@ -1537,8 +1763,11 @@ def main():
     page = parse_page_arg(sys.argv)
     takes_handoff = source in ("compact", "resume", "startup")
     handoff = handoff_block(source, HANDOFF_MAX_UNITS if page else None) if takes_handoff else ""
+    # The lines of Claude Code's auto-memory index that its load limit cuts off, "" when none
+    # are. They follow the handoff and come out of the page budget the same way.
+    preamble = "\n\n".join(p for p in (handoff, auto_memory_block(hook_input)) if p)
     if page:
-        set_page_budget(page[1], handoff)
+        set_page_budget(page[1], preamble)
 
     def build() -> str:
         if not IDENTITY_FILE.exists():
@@ -1582,8 +1811,9 @@ def main():
         # (startup), or a --resume. All three benefit from the pre-boundary self's
         # "first action on resume" pointer; only the framing differs (see handoff_block).
         # `clear` is intentionally excluded: /clear means "give me a clean slate."
-        if handoff:
-            wrapped = handoff + "\n\n" + wrapped
+        # The auto-memory lines follow it, on every source.
+        if preamble:
+            wrapped = preamble + "\n\n" + wrapped
         return wrapped
 
     if page:

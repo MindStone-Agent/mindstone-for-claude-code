@@ -47,6 +47,32 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 
   The transcripts aren't changed, and the snapshot keeps every old chunk.
 
+### Fixed
+- **The end of Claude Code's auto-memory index reaches the session.** Claude Code loads only the
+  first 200 lines or 25KB of its auto-memory index (`~/.claude/projects/<project>/memory/MEMORY.md`)
+  and cuts off the rest; Hearth's index had reached 26,712 bytes, so its last 7 lines never loaded.
+  Memory and index files are never trimmed to fit, so SessionStart now loads the rest:
+  - **What it adds:** every line from 3 before the earliest point Claude Code's limit can fall to
+    the end of the file, under a heading that says Claude Code's limit cut them off and names the
+    file. The cut is counted at 24,400 UTF-8 bytes or line 201, at whole lines, so it never falls
+    later than Claude Code's (measured on 2.1.350 at 25,000 characters); a repeated line is the
+    price of never missing one.
+  - **Which file:** the one Claude Code loads: `autoMemoryDirectory` when a settings file sets it,
+    else the session's project folder under `CLAUDE_CONFIG_DIR` (or `~/.claude`), keyed on the git
+    checkout the session started in (a linked worktree uses its main checkout's). Nothing is added
+    when auto memory is off or the file is missing.
+  - **Size:** at most one page. A longer remainder shows its first lines and names the line range
+    left to read in the file; nothing is dropped without saying so. `--check` reports where the cut
+    falls and how many lines were added. The lines never go to stderr or a log.
+  - **A seventh SessionStart page.** The lines come out of the page budget like the handoff's. Inside
+    six pages they would push other context out: on Hearth's store, 136 memory names left the index
+    instead of 56. The fragment now registers `--page 1/7` to `--page 7/7`; with seven, all 268
+    names are listed and `--check` passes.
+
+  **Upgrading:** re-run `./orchestrator/bootstrap.sh` (a consumer install: `/ms4cc-update`) so
+  settings.json gets the seventh page; the merge replaces the six old entries. Until then the
+  lines still load, in six pages, at the cost of room for the rest.
+
 ## [0.6.0] — 2026-12-14
 
 **Upgrading from 0.5.0.** `orchestrator/settings.fragment.json` changed: SessionStart now runs in six pages (#167), and the Fleet reporter, the StopFailure hook and the needs-input Notification hook are wired (synapse#31).

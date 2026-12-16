@@ -12,27 +12,31 @@
         "hooks": [
           {
             "type": "command",
-            "command": "$ORCHESTRATOR_DIR/.venv/bin/python $ORCHESTRATOR_DIR/hooks/session_start.py --page 1/6"
+            "command": "$ORCHESTRATOR_DIR/.venv/bin/python $ORCHESTRATOR_DIR/hooks/session_start.py --page 1/7"
           },
           {
             "type": "command",
-            "command": "$ORCHESTRATOR_DIR/.venv/bin/python $ORCHESTRATOR_DIR/hooks/session_start.py --page 2/6"
+            "command": "$ORCHESTRATOR_DIR/.venv/bin/python $ORCHESTRATOR_DIR/hooks/session_start.py --page 2/7"
           },
           {
             "type": "command",
-            "command": "$ORCHESTRATOR_DIR/.venv/bin/python $ORCHESTRATOR_DIR/hooks/session_start.py --page 3/6"
+            "command": "$ORCHESTRATOR_DIR/.venv/bin/python $ORCHESTRATOR_DIR/hooks/session_start.py --page 3/7"
           },
           {
             "type": "command",
-            "command": "$ORCHESTRATOR_DIR/.venv/bin/python $ORCHESTRATOR_DIR/hooks/session_start.py --page 4/6"
+            "command": "$ORCHESTRATOR_DIR/.venv/bin/python $ORCHESTRATOR_DIR/hooks/session_start.py --page 4/7"
           },
           {
             "type": "command",
-            "command": "$ORCHESTRATOR_DIR/.venv/bin/python $ORCHESTRATOR_DIR/hooks/session_start.py --page 5/6"
+            "command": "$ORCHESTRATOR_DIR/.venv/bin/python $ORCHESTRATOR_DIR/hooks/session_start.py --page 5/7"
           },
           {
             "type": "command",
-            "command": "$ORCHESTRATOR_DIR/.venv/bin/python $ORCHESTRATOR_DIR/hooks/session_start.py --page 6/6"
+            "command": "$ORCHESTRATOR_DIR/.venv/bin/python $ORCHESTRATOR_DIR/hooks/session_start.py --page 6/7"
+          },
+          {
+            "type": "command",
+            "command": "$ORCHESTRATOR_DIR/.venv/bin/python $ORCHESTRATOR_DIR/hooks/session_start.py --page 7/7"
           },
           {
             "type": "command",

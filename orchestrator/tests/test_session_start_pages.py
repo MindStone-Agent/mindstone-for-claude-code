@@ -462,7 +462,7 @@ def _check(monkeypatch, *flags):
 def test_check_passes_a_healthy_paged_store_and_reports_its_pages(orch, monkeypatch):
     rc, out = _check(monkeypatch)
     assert rc == 0, out
-    assert "pages " in out and "of 6" in out
+    assert "pages " in out and f"of {ss.SESSION_PAGES}," in out
 
 
 def test_check_fails_when_the_text_needs_more_pages_than_registered(orch, monkeypatch):
@@ -470,7 +470,7 @@ def test_check_fails_when_the_text_needs_more_pages_than_registered(orch, monkey
     only the page count shows that the split would cut the end off."""
     ss.IDENTITY_FILE.write_text("# Identity\nI am the test agent.\n" + "\n".join([PARA] * 120))
     rc, out = _check(monkeypatch)
-    assert rc == 1 and "pages and only 6 are registered" in out, out
+    assert rc == 1 and f"pages and only {ss.SESSION_PAGES} are registered" in out, out
     assert "binding rule(s) did not reach context" in out, "every failure is reported, not only the first"
 
 
@@ -515,5 +515,5 @@ def test_check_fails_when_the_index_cannot_hold_every_name(orch, monkeypatch):
 def test_check_prints_the_real_page_count(orch, monkeypatch):
     ss.IDENTITY_FILE.write_text("# Identity\nI am the test agent.\n" + "\n".join([PARA] * 120))
     rc, out = _check(monkeypatch)
-    m = re.search(r"pages +(\d+) of 6", out)
-    assert rc == 1 and m and int(m.group(1)) > 6, out
+    m = re.search(rf"pages +(\d+) of {ss.SESSION_PAGES},", out)
+    assert rc == 1 and m and int(m.group(1)) > ss.SESSION_PAGES, out
