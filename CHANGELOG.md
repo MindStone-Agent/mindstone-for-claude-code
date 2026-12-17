@@ -48,45 +48,58 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   The transcripts aren't changed, and the snapshot keeps every old chunk.
 
 ### Fixed
-- **Every line Claude Code cuts off its auto-memory index reaches the session** (#181 and its
-  follow-up). Claude Code loads only the first 200 lines or 25KB of its auto-memory index
-  (`~/.claude/projects/<project>/memory/MEMORY.md`) and cuts off the rest: 7 lines of Hearth's
-  112-line index, and about 220 of the 355-line index that sessions inside this repository use. Memory
-  and index files are never trimmed to fit, so SessionStart now loads every one of those lines:
+- **The lines Claude Code cuts off its auto-memory index reach the session, up to 40 pages of
+  them** (#181 and its follow-up). Claude Code loads only the first 200 lines or 25KB of its
+  auto-memory index (`~/.claude/projects/<project>/memory/MEMORY.md`) and cuts off the rest: 7
+  lines of Hearth's 112-line index, and about 220 of the 355-line index that sessions inside this
+  repository use. Memory and index files are never trimmed to fit, so SessionStart now loads those
+  lines, in up to 40 pages of their own; past that, the last page names the rest and `--check`
+  fails:
   - **What it adds:** every line from 3 before the earliest point Claude Code's limit can fall to
-    the end of the file. The first part says Claude Code's limit cut them off and names the file,
-    and every part names the file lines it carries. The cut is counted at 24,400 UTF-8 bytes or
-    line 201, at whole lines, so it never falls later than Claude Code's (measured on 2.1.350 at
-    25,000 characters); a repeated line is the price of never missing one.
+    the end of the file, up to 40 pages. The first part says Claude Code's limit cut them off and
+    names the file, and every part names the file lines it carries. The cut is counted at 24,400
+    UTF-8 bytes or line 201, at whole lines, so it never falls later than Claude Code's (measured on
+    2.1.350 at 25,000 characters); a repeated line is the price of never missing one.
   - **Which file:** the one Claude Code loads: `autoMemoryDirectory` when a settings file sets it,
     else the session's project folder under `CLAUDE_CONFIG_DIR` (or `~/.claude`), keyed on the git
     checkout the session started in (a linked worktree uses its main checkout's), with the folder
     name spelled as Claude Code spells it (a long path is cut to 200 characters plus a hash).
     Nothing is added when auto memory is off or the file is missing.
-  - **Pages of their own:** the fragment registers 20 auto-memory pages (`--auto-memory-page 1/20`
-    to `--auto-memory-page 20/20`), each under the same 9,500-unit margin as the context pages. The
-    context pages never carry these lines, so they take no room from identity, the user, the
+  - **Pages of their own:** the fragment registers 40 auto-memory pages (`--auto-memory-page 1/40`
+    to `--auto-memory-page 40/40`), each under the same 9,500-unit margin as the context pages. The
+    context pages don't carry these lines, so they take no room from identity, the user, the
     constitution or the memory index. From inside this repository, #181's single page inside the
     context left 186 of its 227 lines and 51 memory names out of the session; now all 227 (lines 129
     to 355) load in 6 auto-memory pages, all 268 names are listed, and `--check` passes.
-  - **Sized for the largest index we know of:** Cairn's index is 588 lines and loses 468. At the 208
-    characters a line its first 120 imply, that needs 11 of the 20 pages, and 20 hold about 875
-    such lines. Past 20 pages the first 20 load, the
-    last names the line range that did not, stderr says so, and `--check` fails with "the
-    auto-memory cap was hit".
-  - **What it costs:** no index, or one under Claude Code's limit, costs no context: the 20 pages
-    print nothing. Every SessionStart starts the 20 processes (0.14 to 0.16 s of wall time for all
-    20 here, in parallel). An index over the limit costs what its cut-off lines take, up to 9,500
-    characters a page. `--check` reports the cut and the pages used. The lines never go to stderr
-    or a log.
+  - **Sized for the largest index we know of:** Cairn's index is 603 file lines (588 after its
+    15-line frontmatter), and Claude Code cuts 468. The lines it carries average 305 characters,
+    about 149,000 units: 16 of the 40 pages, with room for about 700 more such lines. 20 pages would
+    have been full in about two months at its growth rate. `--check` warns once 75% of the pages are
+    in use. Past 40 pages the first 40 load, the last names the line range that did not, stderr
+    says so, and `--check` fails with "the auto-memory cap was hit".
+  - **Settings from before the auto-memory pages:** an install updated without re-running bootstrap
+    registers none of them. The context pages then carry the first part, as #181 did, with a notice
+    to re-run bootstrap, and `--check` fails ("register 0 of the 40"); it fails the same way when
+    fewer than 40 are registered. The settings are read once per SessionStart, by the process that
+    builds the context pages' shared text, so all seven agree even if bootstrap rewrites them while
+    the pages start.
+  - **What it costs:** no index, or one under Claude Code's limit, costs no context: the 40 pages
+    print nothing. Every SessionStart still starts the 40 processes. Measured on a 14-core Mac at
+    load average 2.7 to 4.4 (5 runs, real processes started together, a fresh session id each run):
+    the 40 auto-memory pages took 0.358 to 0.360 s median with and without an index, all 47
+    session_start.py hooks 0.464 s. The review measured 0.55 s median for all 47 at load 53 to 80.
+    An index over the limit costs what its cut-off lines take, up to 9,500 characters a page.
+    `--check` reports the cut, the pages used and the pages registered, also on a first-run
+    install. The lines never go to stderr or a log.
   - **Seven context pages:** six left 56 memory names out of the index on Hearth's store; seven list
     all 268. The seventh is registered with or without an overflow, so a store that fills its pages
     spends about 9,500 more characters of context per session.
 
-  **Upgrading:** re-run `./orchestrator/bootstrap.sh` (a consumer install: `/ms4cc-update`) right
-  after updating, then start a new session. The merge replaces the old page entries with the seven
-  context pages and the twenty auto-memory pages. Until it runs, the context pages no longer carry
-  the cut-off lines and nothing prints them: they are missing from the session.
+  **Upgrading:** re-run `./orchestrator/bootstrap.sh` (a consumer install: `/ms4cc-update`), then
+  start a new session. The merge replaces the old page entries with the seven context pages and the
+  forty auto-memory pages. Until it runs, the context pages carry only the first part of the cut-off
+  lines, with a notice saying so, and `--check` fails.
+
 
 ## [0.6.0] — 2026-12-14
 

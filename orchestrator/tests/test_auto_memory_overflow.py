@@ -45,6 +45,17 @@ def fixed_lines(n: int, width: int) -> list[str]:
     return [f"- [entry {i:04d}](note_{i:04d}.md) ".ljust(width, "x") for i in range(1, n + 1)]
 
 
+def register(config: Path, auto: int | None = None, context: int | None = None) -> None:
+    """Claude Code's settings.json as bootstrap leaves it: `context` --page hooks and `auto`
+    --auto-memory-page hooks (the fragment's counts unless given)."""
+    auto = ss.AUTO_MEMORY_PAGES if auto is None else auto
+    context = context or ss.SESSION_PAGES
+    cmd = f"/o/.venv/bin/python {HOOKS}/session_start.py"
+    hooks = [{"type": "command", "command": f"{cmd} --page {k}/{context}"} for k in range(1, context + 1)]
+    hooks += [{"type": "command", "command": f"{cmd} --auto-memory-page {k}/{auto}"} for k in range(1, auto + 1)]
+    (config / "settings.json").write_text(json.dumps({"hooks": {"SessionStart": [{"matcher": "*", "hooks": hooks}]}}))
+
+
 def write_index(config: Path, project: Path, lines: list[str] | bytes) -> Path:
     path = config / "projects" / escaped(project) / "memory" / "MEMORY.md"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -426,7 +437,7 @@ def fragment_problems(text: str) -> list[str]:
 def test_the_fragment_registers_exactly_session_pages_pages():
     text = FRAGMENT.read_text(encoding="utf-8")
     assert fragment_problems(text) == []
-    assert ss.AUTO_MEMORY_PAGES == 20 and ss.SESSION_PAGES == 7
+    assert ss.AUTO_MEMORY_PAGES == 40 and ss.SESSION_PAGES == 7
 
 
 def test_control_one_fewer_auto_memory_page_registered_fails_the_fragment_test():
@@ -477,11 +488,13 @@ def test_a_line_longer_than_a_part_is_split_inside_it_and_kept(env):
     assert got[:6] == lines[94:100] and got[-19:] == lines[101:]
 
 
-@pytest.mark.parametrize("width,most", [(207, 12), (249, 15)])
+@pytest.mark.parametrize("width,most", [(207, 12), (249, 15), (305, 18)])
 def test_a_588_line_index_fits_its_468_cut_lines_with_headroom(env, width, most):
-    """Cairn's index is 588 lines and loses 468: its first 120 fill Claude Code's 25,000, so about
-    208 bytes a line (width 207 plus the newline). Width 249 is a line longer than either index
-    measured here. Both fit in AUTO_MEMORY_PAGES with room to spare."""
+    """Cairn's index is 588 lines after its frontmatter and loses 468: its first 120 fill Claude
+    Code's 25,000, so about 208 bytes a line (width 207 plus the newline). Width 305 is the average
+    of the lines it loses (the #182 review); with every line that wide the hook's cut falls at line
+    80 and it carries 512 lines, more than the real index's. All fit in AUTO_MEMORY_PAGES with room
+    to spare."""
     config, project = env
     lines = fixed_lines(588, width)
     path = write_index(config, project, lines)
@@ -543,6 +556,7 @@ def orch(tmp_path, monkeypatch, env):
     lines = fixed_lines(120, 249)  # lines 95-120 (26 lines, 6,500 bytes) fit the block's page
     lines[114] = "- SECRET-MARKER-7f3a must never reach a log ".ljust(249, "x")
     write_index(config, project, lines)
+    register(config)  # the settings bootstrap leaves: every page registered
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(project))  # as Claude Code sets it for hooks; --check reads it
 
     def run(argv, source="startup", module=ss):
@@ -732,8 +746,9 @@ def test_control_overflow_drawn_from_the_context_pages_fails_the_no_room_test(or
     """A mutant that puts the auto-memory lines back into the context pages' budget, as #181 did."""
     run, lines = orch
     config, project = env
-    m = mutant(tmp_path, monkeypatch, "    preamble = handoff if page else \"\\n\\n\".join(",
-               "    preamble = \"\\n\\n\".join(")
+    m = mutant(tmp_path, monkeypatch,
+               "            preamble = \"\\n\\n\".join(p for p in (handoff, *legacy_auto_memory(hook_input)) if p)\n",
+               "            preamble = \"\\n\\n\".join(p for p in (handoff, *auto_memory_parts(hook_input, 10 ** 6)) if p)\n")
     got = overflow_free(lambda argv, source="startup": run(argv, source, module=m), config, project, lines)
     assert got["none"] != got["588"]
 
@@ -742,7 +757,7 @@ def test_control_a_silenced_cap_fails_the_cap_test(orch, env, tmp_path, monkeypa
     run, _ = orch
     config, project = env
     write_index(config, project, fixed_lines(400, 249))
-    m = mutant(tmp_path, monkeypatch, '    if a.get("first_missing") is not None:\n', "    if False:\n")
+    m = mutant(tmp_path, monkeypatch, '        if a.get("first_missing") is not None:\n', "        if False:\n")
     monkeypatch.setattr(m, "AUTO_MEMORY_PAGES", 3)
     rc, report = check(monkeypatch, module=m)
     assert rc == 0 and "auto-memory cap was hit" not in report
@@ -771,3 +786,159 @@ def test_control_a_hook_that_cuts_late_fails_the_no_gap_test(env, monkeypatch):
     monkeypatch.setattr(ss, "AUTO_MEMORY_LIMIT_BYTES", 40_000)
     monkeypatch.setattr(ss, "AUTO_MEMORY_OVERLAP_LINES", 0)
     assert any(gap(config, project, seed) for seed in range(40))
+
+
+# ---------------------------------------------------------------- settings from before the auto-memory pages (#182 review S1-1)
+
+@pytest.mark.parametrize("context", [ss.SESSION_PAGES, 6])
+def test_settings_without_the_auto_memory_pages_still_carry_the_lines_and_say_so(orch, env, context, monkeypatch):
+    """A direct checkout updated by `git pull` without re-running bootstrap: its settings register
+    no --auto-memory-page hooks. The context pages then carry the first part, as #181 did, with a
+    notice, and --check fails."""
+    run, lines = orch
+    config, _ = env
+    register(config, auto=0, context=context)
+    got = pages(run, context)
+    joined = "\n".join(got)
+    assert all(u16(p) <= HOOK_CAP for p in got)
+    assert missing(joined, lines[94:]) == []
+    assert "register no --auto-memory-page hooks" in joined and "bootstrap.sh" in joined
+    for i in range(60):
+        assert f"Rule {i:02d} always holds" in joined
+    rc, report = check(monkeypatch)
+    assert rc == 1 and f"FAIL: Claude Code's settings register 0 of the {ss.AUTO_MEMORY_PAGES}" in report, report
+
+
+def test_registered_auto_memory_pages_are_never_injected_twice(orch):
+    run, lines = orch
+    joined = "\n".join(pages(run, ss.SESSION_PAGES))
+    assert HEADING not in joined and "register no --auto-memory-page" not in joined
+    assert missing(joined, lines[94:]) == lines[94:]
+    assert injected_lines("\n".join(memory_pages(run))) == lines[94:]
+
+
+def test_fewer_pages_registered_than_the_fragment_has_fails_check(orch, env, monkeypatch):
+    run, _ = orch
+    config, _ = env
+    register(config, auto=20)
+    rc, report = check(monkeypatch)
+    assert rc == 1 and f"FAIL: Claude Code's settings register 20 of the {ss.AUTO_MEMORY_PAGES}" in report, report
+    assert "loads at most 20 page(s)" in report
+
+
+def test_the_context_pages_read_the_settings_once_even_if_bootstrap_rewrites_them_mid_session_start(orch, env):
+    """Cairn's caveat: the seven context processes start together. If bootstrap rewrites
+    settings.json between them, they must still split one text: the notice and the first part once,
+    every rule once, nothing lost."""
+    run, lines = orch
+    config, _ = env
+    n = ss.SESSION_PAGES
+    register(config, auto=0)
+    first = run(["--page", f"1/{n}"], source="startup-reg")
+    register(config)
+    rest = [run(["--page", f"{k}/{n}"], source="startup-reg") for k in range(2, n + 1)]
+    joined = "\n".join([first, *rest])
+    assert joined.count("register no --auto-memory-page hooks") == 1
+    assert missing(joined, lines[94:]) == []
+    rules = [l for l in joined.split("\n") if l.startswith("- **`feedback_rule_")]
+    assert len(rules) == len(set(rules)) == 60
+
+
+def test_a_first_run_install_still_checks_its_auto_memory_index(orch, env, monkeypatch):
+    run, _ = orch
+    config, _ = env
+    ss.IDENTITY_FILE.unlink()
+    rc, report = check(monkeypatch)
+    assert rc == 0, report
+    assert "first-run install" in report
+    assert re.search(rf"lines 95-120 added in 1 of {ss.AUTO_MEMORY_PAGES} auto-memory pages", report), report
+    register(config, auto=0)
+    rc, report = check(monkeypatch)
+    assert rc == 1 and "FAIL: Claude Code's settings register 0 of the" in report, report
+
+
+@pytest.mark.parametrize("needed_pages,registered,warns", [(3, 4, True), (2, 4, False), (4, 5, True)])
+def test_check_warns_from_three_quarters_of_the_pages(orch, env, monkeypatch, needed_pages, registered, warns):
+    run, _ = orch
+    config, project = env
+    monkeypatch.setattr(ss, "AUTO_MEMORY_PAGES", registered)
+    lines = fixed_lines(94 + 36 * needed_pages - 30, 249)  # about 36 lines a part
+    write_index(config, project, lines)
+    rc, report = check(monkeypatch)
+    a = ss.LAST_AUTO_MEMORY
+    assert a["needed"] == needed_pages and a["first_missing"] is None, (a, report)
+    assert rc == 0, report
+    assert ("WARN: the auto-memory lines use" in report) == warns, report
+
+
+def test_control_without_the_fallback_the_old_settings_test_fails(orch, env, tmp_path, monkeypatch):
+    run, lines = orch
+    config, _ = env
+    register(config, auto=0)
+    m = mutant(tmp_path, monkeypatch, "    first = auto_memory_parts(hook_input, 1)\n", "    first = []\n")
+    joined = "\n".join(run(["--page", f"{k}/{ss.SESSION_PAGES}"], module=m) for k in range(1, ss.SESSION_PAGES + 1))
+    assert missing(joined, lines[94:]) == lines[94:]
+
+
+def test_control_a_fallback_that_always_injects_fails_the_twice_test(orch, tmp_path, monkeypatch):
+    run, lines = orch
+    m = mutant(tmp_path, monkeypatch, "    if auto_memory_pages_registered(session_project_dir(hook_input)):\n", "    if False:\n")
+    joined = "\n".join(run(["--page", f"{k}/{ss.SESSION_PAGES}"], module=m) for k in range(1, ss.SESSION_PAGES + 1))
+    assert HEADING in joined
+
+
+def test_control_a_silent_registration_check_fails_the_old_settings_test(orch, env, tmp_path, monkeypatch):
+    run, _ = orch
+    config, _ = env
+    register(config, auto=0)
+    m = mutant(tmp_path, monkeypatch, "        if a.get(\"cut_off\") and registered < AUTO_MEMORY_PAGES:\n", "        if False:\n")
+    rc, report = check(monkeypatch, module=m)
+    assert rc == 0 and "FAIL: Claude Code's settings register" not in report
+
+
+# ---------------------------------------------------------------- mutants that survived round 1 (#182 review S2-2)
+
+@pytest.mark.parametrize("width", [3, 10, 40])
+def test_many_short_lines_keep_every_part_under_the_page_size(env, width):
+    """A part's newlines count against its room: 12,000 short lines put thousands in one part."""
+    config, project = env
+    lines = [f"{i % 10}".ljust(width, "k") for i in range(12_000)]
+    write_index(config, project, lines)
+    parts = parts_for(project, 10 ** 6)
+    assert parts and all(u16(p) <= ss.PAGE_CHARS for p in parts), max(u16(p) for p in parts)
+    assert injected_lines("\n".join(parts)) == lines[197:]
+
+
+def test_every_part_comes_from_one_read_even_if_the_index_changes_mid_session_start(orch, env):
+    run, _ = orch
+    config, project = env
+    lines = fixed_lines(400, 249)
+    write_index(config, project, lines)
+    n = ss.AUTO_MEMORY_PAGES
+    first = run(["--auto-memory-page", f"1/{n}"], source="startup-snap")
+    write_index(config, project, ["- [inserted](x.md) " + "i" * 200] * 30 + lines)
+    rest = [run(["--auto-memory-page", f"{k}/{n}"], source="startup-snap") for k in range(2, n + 1)]
+    assert injected_lines("\n".join([first, *rest])) == lines[94:]
+
+
+def test_the_auto_memory_share_never_hands_out_the_context_text(orch):
+    got_ctx = ss.shared_page_text("t-kind", "startup", 7, lambda: "CONTEXT")
+    got_mem = ss.shared_page_text("t-kind", "startup", 7, lambda: "[]", kind="auto-memory")
+    assert (got_ctx, got_mem) == ("CONTEXT", "[]")
+
+
+def test_an_index_shaped_like_cairns_fits_in_well_under_three_quarters_of_the_pages(env):
+    """Cairn's index as the review measured it: 603 file lines, a 15-line frontmatter, 120 lines
+    that fill Claude Code's 25,000, then 468 cut lines of about 305 characters. The review counted
+    16 of 40 pages at its real path; pytest's longer temporary path costs about a line a part."""
+    config, project = env
+    front = ["---", "name: memory index", "description: index of every memory", "type: index"] + \
+            [f"note_{i}: x" for i in range(9)] + ["metadata: none", "---"]
+    lines = front + fixed_lines(120, 207) + [l.replace("entry", "later") for l in fixed_lines(468, 305)]
+    assert len(front) == 15 and len(lines) == 603
+    write_index(config, project, lines)
+    parts = parts_for(project)
+    a = ss.LAST_AUTO_MEMORY
+    assert injected_lines("\n".join(parts)) == lines[a["start"] - 1:]
+    assert a["needed"] in (16, 17) and a["first_missing"] is None, a["needed"]
+    assert a["needed"] < ss.AUTO_MEMORY_PAGES * ss.AUTO_MEMORY_WARN_SHARE

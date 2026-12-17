@@ -1090,14 +1090,53 @@ def check_mode() -> int:
     running agent could not even read the error, because the error is in the thing
     that failed to load. So: loud here, degraded-but-honest there.
     """
+    paged = "--unpaged" not in sys.argv
+    # Claude Code's auto-memory index first: it doesn't depend on IDENTITY.md, so a first-run
+    # install still learns that its index is cut off and whether the pages that carry it exist.
+    memory_fails: list[str] = []
+    memory_parts: list[str] = []
+    a: dict = {}
+    if paged:
+        memory_parts = auto_memory_parts({}, AUTO_MEMORY_PAGES)
+        a = dict(LAST_AUTO_MEMORY)
+        registered = auto_memory_pages_registered(session_project_dir({}))
+        if not a:
+            print("auto memory     no index for this directory (or auto memory is off)")
+        elif not a["cut_off"]:
+            print(f"auto memory     {a['path']}: under Claude Code's load limit, nothing to add")
+        else:
+            print(f"auto memory     {a['path']}: Claude Code's limit falls at line {a['cut']} of {a['total']} "
+                  f"at the earliest; lines {a['start']}-{a['total']} added in {a['needed']} of "
+                  f"{AUTO_MEMORY_PAGES} auto-memory pages, largest {a['largest']:,} UTF-16 units")
+            print(f"auto memory     Claude Code's settings register {registered} of the {AUTO_MEMORY_PAGES} "
+                  "--auto-memory-page hooks")
+            if a["first_missing"] is None and a["needed"] >= AUTO_MEMORY_PAGES * AUTO_MEMORY_WARN_SHARE:
+                print(f"WARN: the auto-memory lines use {a['needed']} of the {AUTO_MEMORY_PAGES} pages "
+                      f"({AUTO_MEMORY_WARN_SHARE:.0%} or more). Raise AUTO_MEMORY_PAGES and register as "
+                      "many --auto-memory-page hooks in settings.fragment.json before the cap is hit.")
+        if a.get("first_missing") is not None:
+            memory_fails.append(
+                f"FAIL: the auto-memory cap was hit: the cut-off lines of {a['path']} need {a['needed']} "
+                f"pages and only {AUTO_MEMORY_PAGES} are registered (AUTO_MEMORY_PAGES), so lines "
+                f"{a['first_missing']}-{a['total']} are not in the session. The last page names them.")
+        if a.get("cut_off") and registered < AUTO_MEMORY_PAGES:
+            memory_fails.append(
+                f"FAIL: Claude Code's settings register {registered} of the {AUTO_MEMORY_PAGES} "
+                f"--auto-memory-page hooks, so a session loads at most {max(registered, 1)} page(s) of "
+                f"the lines cut off {a['path']} ({a['needed']} needed now). Run ./orchestrator/bootstrap.sh, "
+                "then start a new session.")
+        if any(units(p) > PAGE_CHARS for p in memory_parts):
+            memory_fails.append(f"FAIL: an auto-memory page is over {PAGE_CHARS:,} UTF-16 units.")
+
     if not IDENTITY_FILE.exists():
-        print("[check] no IDENTITY.md — first-run install, nothing to verify.")
-        return 0
+        print("[check] no IDENTITY.md — first-run install, nothing else to verify.")
+        for line in memory_fails:
+            print("\n" + line)
+        return 1 if memory_fails else 0
 
     # Measure what a live session gets: the pages the fragment registers, after the largest
     # handoff a session carries (compact framing, capped as in paged mode), fitted to the
     # pages. `--check --unpaged` keeps the old single-block measurement.
-    paged = "--unpaged" not in sys.argv
     active = infer_active_projects(os.getcwd())
     if paged:
         handoff = handoff_block("compact", HANDOFF_MAX_UNITS)
@@ -1108,22 +1147,12 @@ def check_mode() -> int:
             return handoff + "\n\n" + wrapped if handoff else wrapped
         text = fit_to_pages(build, SESSION_PAGES)
         all_pages = split_pages(text)
-        memory_parts = auto_memory_parts({}, AUTO_MEMORY_PAGES)
     else:
         assemble_context(active)
     r = LAST_ASSEMBLY
-    a = LAST_AUTO_MEMORY if paged else {}
     if paged:
         print(f"pages           {len(all_pages)} of {SESSION_PAGES}, largest "
               f"{max(units(p) for p in all_pages):,} UTF-16 units (cap 10,000); handoff {units(handoff):,}")
-        if not a:
-            print("auto memory     no index for this directory (or auto memory is off)")
-        elif not a["cut_off"]:
-            print(f"auto memory     {a['path']}: under Claude Code's load limit, nothing to add")
-        else:
-            print(f"auto memory     {a['path']}: Claude Code's limit falls at line {a['cut']} of {a['total']} "
-                  f"at the earliest; lines {a['start']}-{a['total']} added in {a['needed']} of "
-                  f"{AUTO_MEMORY_PAGES} auto-memory pages, largest {a['largest']:,} UTF-16 units")
     print(f"budget          {r['budget']:,} chars")
     share = f"{r['emitted']/r['budget']*100:.1f}%" if r["budget"] else "budget fitted to 0"
     print(f"emitted         {r['emitted']:,} ({share})  <- what actually reaches context")
@@ -1145,13 +1174,8 @@ def check_mode() -> int:
         print(f"\nFAIL: the session context needs {len(all_pages)} pages and only {SESSION_PAGES} are "
               "registered: the split would cut the end off.")
         failed = True
-    if a.get("first_missing") is not None:
-        print(f"\nFAIL: the auto-memory cap was hit: the cut-off lines of {a['path']} need {a['needed']} "
-              f"pages and only {AUTO_MEMORY_PAGES} are registered (AUTO_MEMORY_PAGES), so lines "
-              f"{a['first_missing']}-{a['total']} are not in the session. The last page names them.")
-        failed = True
-    if paged and any(units(p) > PAGE_CHARS for p in memory_parts):
-        print(f"\nFAIL: an auto-memory page is over {PAGE_CHARS:,} UTF-16 units.")
+    for line in memory_fails:
+        print("\n" + line)
         failed = True
     if r["missing_invariants"]:
         print(f"\nFAIL — {len(r['missing_invariants'])} binding rule(s) did not reach context:")
@@ -1575,14 +1599,17 @@ def page_wrapper(page: str, k: int, n: int) -> str:
 AUTO_MEMORY_LIMIT_BYTES = 24_400
 AUTO_MEMORY_LIMIT_LINES = 200       # the docs' "first 200 lines"
 AUTO_MEMORY_OVERLAP_LINES = 3
-# The pages settings.fragment.json registers for the cut-off lines (--auto-memory-page k/20), each
+# The pages settings.fragment.json registers for the cut-off lines (--auto-memory-page k/40), each
 # at most PAGE_CHARS UTF-16 units, the same margin under Claude Code's 10,000 cap as the context
 # pages. A page with nothing to carry prints nothing, so an index under Claude Code's limit costs no
-# context at all, only the processes. Sizing: Cairn's 588-line index loses 468 lines, about 208
-# characters each (the 120 lines Claude Code loads fill its 25,000), about 97,000 units in all,
-# which is 11 pages; 20 pages hold about 185,000 units, 875 such lines. An index that needs more
-# loads the first 20 pages, names the rest by line range on the last one, and fails --check.
-AUTO_MEMORY_PAGES = 20
+# context at all, only the processes. Sizing (2026-12-16 review): Cairn's index is 603 file lines,
+# 588 after its 15-line frontmatter, and Claude Code cuts 468 of them. The lines carried average 305
+# characters, about 149,000 units: 16 of 40 pages, with room for about 700 more such lines. At its
+# growth rate, 20 pages would have been full in about two months. An index that needs more than 40
+# loads the first 40, names the rest by line range on the last one, and fails --check; --check
+# warns from AUTO_MEMORY_WARN_SHARE of the pages on.
+AUTO_MEMORY_PAGES = 40
+AUTO_MEMORY_WARN_SHARE = 0.75
 # Claude Code's managed (policy) settings file, which outranks every other settings file.
 AUTO_MEMORY_MANAGED_SETTINGS = (Path("/Library/Application Support/ClaudeCode/managed-settings.json")
                                 if sys.platform == "darwin" else Path("/etc/claude-code/managed-settings.json"))
@@ -1692,6 +1719,46 @@ def _claude_setting(key: str, project: Path, config: Path):
         if isinstance(data, dict) and key in data:
             return data[key]
     return None
+
+
+def auto_memory_pages_registered(project: Path) -> int:
+    """How many distinct `session_start.py --auto-memory-page k/n` SessionStart hooks Claude Code's
+    settings files register (managed, project-local, project, user). Hooks add up across the files,
+    so every file is read. 0 means settings from before the auto-memory pages: an install updated
+    without re-running bootstrap, whose context pages must then carry the cut-off lines themselves."""
+    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
+    found: set[int] = set()
+    for f in (AUTO_MEMORY_MANAGED_SETTINGS, project / ".claude" / "settings.local.json",
+              project / ".claude" / "settings.json", config / "settings.json"):
+        try:
+            groups = json.loads(f.read_text(encoding="utf-8"))["hooks"]["SessionStart"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        for group in groups if isinstance(groups, list) else []:
+            for hook in (group.get("hooks") or []) if isinstance(group, dict) else []:
+                command = hook.get("command") if isinstance(hook, dict) else None
+                if isinstance(command, str) and "session_start.py" in command:
+                    registered = parse_page_arg(command.split(), "--auto-memory-page")
+                    if registered:
+                        found.add(registered[0])
+    return len(found)
+
+
+AUTO_MEMORY_REBOOTSTRAP = (
+    "[MS4CC: Claude Code's settings register no --auto-memory-page hooks: this install was updated "
+    "without re-running bootstrap. Only the first part of the lines Claude Code cut off its "
+    "auto-memory index is below; if more did not fit, its last line names them. Tell the user to "
+    "run ./orchestrator/bootstrap.sh and start a new session.]")
+
+
+def legacy_auto_memory(hook_input: dict) -> list[str]:
+    """What the context pages carry of the cut-off lines: nothing when Claude Code's settings
+    register --auto-memory-page hooks, since those pages carry them. When the settings register
+    none (updated without bootstrap), the first part, as #181 did, after a notice saying so."""
+    if auto_memory_pages_registered(session_project_dir(hook_input)):
+        return []
+    first = auto_memory_parts(hook_input, 1)
+    return [AUTO_MEMORY_REBOOTSTRAP, *first] if first else []
 
 
 def auto_memory_index(project: Path) -> Path | None:
@@ -1886,13 +1953,12 @@ def main():
     page = parse_page_arg(sys.argv)
     takes_handoff = source in ("compact", "resume", "startup")
     handoff = handoff_block(source, HANDOFF_MAX_UNITS if page else None) if takes_handoff else ""
-    # The context pages never carry the auto-memory lines: those have their own pages
-    # (--auto-memory-page), so they cannot take room from anything here. Without --page (one block,
+    # The context pages don't carry the auto-memory lines: those have their own pages
+    # (--auto-memory-page), so they take no room from anything here, unless the settings register
+    # none of those pages (legacy_auto_memory, decided in build_pages). Without --page (one block,
     # no pages registered) the block carries all of them after the handoff.
     preamble = handoff if page else "\n\n".join(
         p for p in (handoff, *auto_memory_parts(hook_input, 10 ** 6)) if p)
-    if page:
-        set_page_budget(page[1], preamble)
 
     def build() -> str:
         if not IDENTITY_FILE.exists():
@@ -1941,9 +2007,16 @@ def main():
         return wrapped
 
     if page:
+        def build_pages() -> str:
+            # Runs only in the process that builds the shared text, so the settings are read once
+            # per SessionStart: every page splits one answer about the --auto-memory-page hooks,
+            # even if settings.json is rewritten while the pages start.
+            nonlocal preamble
+            preamble = "\n\n".join(p for p in (handoff, *legacy_auto_memory(hook_input)) if p)
+            set_page_budget(page[1], preamble)
+            return fit_to_pages(build, page[1])
         # One text for every page of this SessionStart (see shared_page_text).
-        wrapped = shared_page_text(str(hook_input.get("session_id") or ""), source, page[1],
-                                   lambda: fit_to_pages(build, page[1]))
+        wrapped = shared_page_text(str(hook_input.get("session_id") or ""), source, page[1], build_pages)
     else:
         wrapped = build()
 
