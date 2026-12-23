@@ -34,12 +34,9 @@ def _legacy_codec() -> str:
             name = f"cp{ctypes.windll.kernel32.GetACP()}"
             if codecs.lookup(name).name != "utf-8":  # 65001: this Windows is set to UTF-8
                 return name
-        except (AttributeError, LookupError, OSError):
+        except (AttributeError, ImportError, LookupError, OSError):
             pass
     return "cp1252"
-
-
-_LEGACY = _legacy_codec()
 
 
 def read_user_text(path: Path) -> str:
@@ -48,20 +45,20 @@ def read_user_text(path: Path) -> str:
     Everything is written as UTF-8 now, but on Windows the default used to be the ANSI code page, and
     strict UTF-8 stops at its first dash or accented letter: a rule was skipped, or the session
     started without its memory. A line that isn't UTF-8 is read in the old code page, line by line,
-    because a log can hold both (one line holding both is read as the old code page). A file with NUL
-    bytes isn't text in either, so it still raises. A byte order mark is dropped, since it hid a
-    memory's frontmatter. Newlines as in Path.read_text."""
+    because a log can hold both (one line holding both is read as the old code page). A crash can end
+    a file in NUL bytes; with NULs anywhere else it isn't text in either (UTF-16), so it still raises.
+    A byte order mark is dropped, since it hid a memory's frontmatter. Newlines as in Path.read_text."""
     data = path.read_bytes()
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
-        if b"\0" in data:
+        if b"\0" in data.rstrip(b"\0"):
             raise
-        lines = []
+        old, lines = _legacy_codec(), []
         for line in data.split(b"\n"):
             try:
                 lines.append(line.decode("utf-8"))
             except UnicodeDecodeError:
-                lines.append(line.decode(_LEGACY, "replace"))
+                lines.append(line.decode(old, "replace"))
         text = "\n".join(lines)
     return text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
