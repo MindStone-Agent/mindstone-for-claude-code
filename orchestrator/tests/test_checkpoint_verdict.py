@@ -207,16 +207,16 @@ def test_a_memory_file_could_not_be_indexed(checkpoint):
 
 
 def test_a_memory_file_that_is_not_text(checkpoint):
-    checkpoint.memory.write_bytes(b"---\nname: a\n---\n\n\xff\xfe\n")
+    checkpoint.memory.write_bytes("---\nname: a\n---\n\nbody\n".encode("utf-16"))
     assert_degraded(checkpoint.run(), "feedback_a.md: could not be read ('utf-8' codec can't decode")
 
 
 def test_a_memory_file_that_cannot_be_opened_says_why(checkpoint):
-    denied = ("import pathlib\nreal = pathlib.Path.read_text\n"
-              "def read_text(self, *a, **k):\n"
+    denied = ("import pathlib\nreal = pathlib.Path.read_bytes\n"
+              "def read_bytes(self):\n"
               "    if self.name == 'feedback_a.md': raise PermissionError(13, 'Permission denied')\n"
-              "    return real(self, *a, **k)\n"
-              "pathlib.Path.read_text = read_text")
+              "    return real(self)\n"
+              "pathlib.Path.read_bytes = read_bytes")
     assert_degraded(checkpoint.run(before=denied), "feedback_a.md: could not be read ([Errno 13] Permission denied")
 
 

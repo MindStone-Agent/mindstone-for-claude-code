@@ -10,6 +10,7 @@ from __future__ import annotations
 import errno
 import os
 import subprocess
+import sys
 import time
 
 try:
@@ -61,3 +62,12 @@ def detached() -> dict:
     if WINDOWS:
         return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
     return {"start_new_session": True}
+
+
+def utf8_stdio() -> None:
+    """Read and write UTF-8 on stdin, stdout and stderr, as Claude Code does. A pipe on Windows
+    uses the ANSI code page instead: a dash arrives garbled, and an emoji can't be printed at all.
+    Call it first in a script's __main__ block. Each stream keeps its own error handling."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and (stream.encoding or "").lower().replace("-", "") != "utf8":
+            stream.reconfigure(encoding="utf-8", errors=stream.errors)

@@ -292,14 +292,14 @@ def mark_sent(session: str, ts: str) -> None:
     """Record the ts of the newest status sent, so a held snapshot never overwrites it."""
     if _ensure_state_dir():
         try:
-            _state_file(session, "status.sent").write_text(ts)
+            _state_file(session, "status.sent").write_text(ts, encoding="utf-8", newline="\n")
         except OSError:
             pass
 
 
 def last_sent(session: str) -> str:
     try:
-        return _state_file(session, "status.sent").read_text().strip()
+        return _state_file(session, "status.sent").read_text(encoding="utf-8").strip()
     except OSError:
         return ""
 
@@ -324,20 +324,20 @@ def remember_mode(session: str, mode: object) -> None:
         return
     path = _state_file(session, "mode")
     try:
-        if path.read_text() == mode:
+        if path.read_text(encoding="utf-8") == mode:
             return
     except OSError:
         pass
     if _ensure_state_dir():
         try:
-            path.write_text(mode)
+            path.write_text(mode, encoding="utf-8", newline="\n")
         except OSError:
             pass
 
 
 def read_mode(session: str) -> str | None:
     try:
-        mode = _state_file(session, "mode").read_text().strip()
+        mode = _state_file(session, "mode").read_text(encoding="utf-8").strip()
     except OSError:
         return None
     return mode if mode in PERMISSION_MODES else None

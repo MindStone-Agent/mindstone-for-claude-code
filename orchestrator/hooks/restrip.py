@@ -152,7 +152,7 @@ def iter_line_ranges(path: Path, ranges: list[tuple[int, int]]):
         return
     k = 0
     buf: list[str] = []
-    with path.open() as f:
+    with path.open(encoding="utf-8") as f:
         for n, line in enumerate(f, 1):
             if n < want[k][0]:
                 continue
@@ -483,4 +483,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    import oscompat
+    oscompat.utf8_stdio()
     sys.exit(main())

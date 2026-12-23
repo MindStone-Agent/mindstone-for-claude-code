@@ -25,6 +25,7 @@ import sys
 from pathlib import Path
 
 from embedder import Embedder, is_failed_vector, scrub
+from textclean import read_user_text
 try:
     from embedder import SAFE_INPUT_CHARS as _SAFE_INPUT_CHARS
 except ImportError:  # older embedder build without the constant
@@ -533,7 +534,7 @@ class Indexer:
             return 0
         # Scrub before chunking: a split can cut a secret across two chunks,
         # and a half-token matches no rule (upsert scrubs each chunk again).
-        text = scrub(path.read_text())
+        text = scrub(read_user_text(path))
         chunks = chunk_markdown(text, str(path))
         if not chunks:
             return 0
@@ -568,7 +569,7 @@ class Indexer:
         """
         if not path.exists():
             return 0
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         total_lines = text.count("\n") + 1
         last_embedded = self.store.max_end_line_for_source(str(path))
 
@@ -650,6 +651,8 @@ class Indexer:
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
+    import oscompat
+    oscompat.utf8_stdio()
     import sys
     from pathlib import Path
 

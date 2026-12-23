@@ -53,7 +53,7 @@ def test_a_capped_handoff_keeps_precompacts_recent_tail_whole(tmp_path, monkeypa
 
 def test_a_long_pasted_line_does_not_empty_the_capped_handoff(tmp_path, monkeypatch):
     monkeypatch.setattr(ss, "HANDOFF_PATH", tmp_path / ".handoff.md")
-    ss.HANDOFF_PATH.write_text("# Handoff\nRIGHT NOW: marker\n" + "z\U0001F600" * 25_000 + "\nlast line")
+    ss.HANDOFF_PATH.write_text("# Handoff\nRIGHT NOW: marker\n" + "z\U0001F600" * 25_000 + "\nlast line", encoding="utf-8")
     block = ss.handoff_block("compact", ss.HANDOFF_MAX_UNITS)
     assert u16(block) <= ss.HANDOFF_MAX_UNITS and "RIGHT NOW: marker" in block
     assert u16(block) > ss.HANDOFF_MAX_UNITS // 2, f"only {u16(block)} of {ss.HANDOFF_MAX_UNITS} units used"

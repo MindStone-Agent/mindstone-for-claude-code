@@ -70,7 +70,7 @@ def log(path_kind: str, query: str, records: list[dict]) -> None:
                 "injected": rec.get("injected"),
             }
             lines.append(json.dumps(row, default=str))
-        with LOG_PATH.open("a") as f:
+        with LOG_PATH.open("a", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(lines) + "\n")
     except Exception:
         # Fail-open: usage logging must never break a recall path.
@@ -83,7 +83,7 @@ def log_skip(kind: str) -> None:
     try:
         LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         row = {"ts": datetime.now(tz=timezone.utc).isoformat(), "path": "auto-skip", "kind": kind}
-        with LOG_PATH.open("a") as f:
+        with LOG_PATH.open("a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(row) + "\n")
     except Exception:
         return

@@ -36,6 +36,7 @@ from pathlib import Path
 # Found even when Python leaves the script's own folder off its path (PYTHONSAFEPATH, `python -P`).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oscompat  # noqa: E402
+from textclean import read_user_text  # noqa: E402
 from claude_dirs import cc_sanitize as _cc_sanitize, config_dir, project_dir_names  # noqa: E402, F401
 
 # Canonical authority base (log1p(hits) + 3*prevented) lives in memory_weight.py so
@@ -455,7 +456,7 @@ def load_memory_files():
         return results
     for path in sorted(MEMORY_DIR.glob("*.md")):
         try:
-            text = path.read_text()
+            text = read_user_text(path)
             fm, body = parse_frontmatter(text)
             results.append((path, fm, body))
         except Exception as e:
@@ -488,10 +489,10 @@ def assemble_context(active_projects: set) -> str:
     # their own — an agent without its identity is not a degraded agent, it is a
     # different one. The overage is reported rather than silently absorbed.
     if IDENTITY_FILE.exists():
-        add(TIER_IDENTITY, "## IDENTITY (who I am)\n" + IDENTITY_FILE.read_text(),
+        add(TIER_IDENTITY, "## IDENTITY (who I am)\n" + read_user_text(IDENTITY_FILE),
             label="IDENTITY", required=True)
     if USER_FILE.exists():
-        add(TIER_USER, "## USER (who I'm working with)\n" + USER_FILE.read_text(),
+        add(TIER_USER, "## USER (who I'm working with)\n" + read_user_text(USER_FILE),
             label="USER", required=True)
 
     # --- Critical memories: FULL CONTENT injection ---
@@ -652,8 +653,7 @@ def assemble_context(active_projects: set) -> str:
 
     # --- Recent LOG tail for continuity ---
     if LOG_FILE.exists():
-        # "replace": entries written on Windows before the log was UTF-8 hold bytes that aren't.
-        log_text = LOG_FILE.read_text(encoding="utf-8", errors="replace")
+        log_text = read_user_text(LOG_FILE)
         lines = log_text.split("\n")
         tail = "\n".join(lines[-LOG_TAIL_LINES:])
         add(TIER_LOG, "## RECENT LOG (tail for continuity)\n" + tail, label="RECENT LOG")
@@ -923,7 +923,7 @@ def first_run_invitation() -> str:
         lines.append("")
         lines.append("## Invitation text (read this if proceeding with Option 1)")
         lines.append("")
-        lines.append(invite.read_text())
+        lines.append(invite.read_text(encoding="utf-8"))
     return "\n".join(lines)
 
 # ---------------------------------------------------------------------------
@@ -957,7 +957,7 @@ def handoff_block(source: str, max_units: int | None = None) -> str:
     try:
         if not HANDOFF_PATH.exists():
             return ""
-        content = HANDOFF_PATH.read_text().strip()
+        content = read_user_text(HANDOFF_PATH).strip()
         if not content:
             return ""
         if source == "compact":
@@ -1064,7 +1064,7 @@ def kick_deferred_embed() -> None:
         # success line and any traceback are visible after the fact. The parent
         # closes its handle right after Popen; the child keeps the inherited fd.
         log_path = TRANSCRIPTS_DIR / ".deferred-embed.log"
-        logf = open(log_path, "a")
+        logf = open(log_path, "a", encoding="utf-8", newline="\n")
         try:
             subprocess.Popen(
                 [sys.executable, "-c", code],
@@ -1234,7 +1234,7 @@ def minimal_context(err: Exception) -> str:
     for label, path in (("IDENTITY (who I am)", IDENTITY_FILE), ("USER (who I'm working with)", USER_FILE)):
         try:
             if path.exists():
-                parts.append(f"## {label}\n{path.read_text()}")
+                parts.append(f"## {label}\n" + read_user_text(path))
         except Exception:  # noqa: BLE001
             parts.append(f"## {label}\n_unreadable_")
 
@@ -1242,7 +1242,7 @@ def minimal_context(err: Exception) -> str:
     try:
         for p in sorted(MEMORY_DIR.glob("*.md")):
             try:
-                text = p.read_text()
+                text = read_user_text(p)
             except Exception:  # noqa: BLE001
                 unreadable += 1
                 continue
@@ -1332,7 +1332,7 @@ def _self_test() -> int:
     # list was non-empty for a store with inline invariants and empty for this
     # one. Assert the number, not the heading.
     on_disk = sum(1 for p in MEMORY_DIR.glob("*.md")
-                  if any(l.startswith("invariant:") for l in p.read_text(errors="ignore").splitlines()[:80]))
+                  if any(l.startswith("invariant:") for l in p.read_text(encoding="utf-8", errors="ignore").splitlines()[:80]))
     recovered = ctx.count("\n- **`")
     ck(f"degraded boot recovers ALL {on_disk} binding rules from disk",
        recovered, on_disk)
@@ -1340,7 +1340,7 @@ def _self_test() -> int:
     # handles inline values must fail this, not pass it vacuously.
     ck("CONTROL the store really does use block scalars (so this is not vacuous)",
        on_disk > 0 and any(
-           p.read_text(errors="ignore").find("invariant: >") >= 0
+           p.read_text(encoding="utf-8", errors="ignore").find("invariant: >") >= 0
            for p in MEMORY_DIR.glob("*.md")))
     # CONTROL: it must be materially smaller than a healthy assembly, or it is
     # not a floor — it is the same code path wearing a different label.
@@ -1461,7 +1461,7 @@ def shared_page_text(session_id: str, source: str, n: int, build, kind: str = "c
         # O_NOFOLLOW on every open as well as the folder check: a link is never followed.
         lock_path = PAGE_SHARE_DIR / f"{key}.lock"
         lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | _NOFOLLOW, 0o600)
-        with os.fdopen(lock_fd, "w") as lock:
+        with os.fdopen(lock_fd, "wb") as lock:
             deadline = time.monotonic() + PAGE_SHARE_LOCK_SECONDS
             while True:
                 try:
@@ -2025,4 +2025,5 @@ def main():
     print(json.dumps(output))
 
 if __name__ == "__main__":
+    oscompat.utf8_stdio()
     main()

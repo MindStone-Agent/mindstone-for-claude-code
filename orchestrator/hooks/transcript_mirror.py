@@ -34,7 +34,7 @@ def mirror(src: Path, dst: Path) -> bool:
     read at the start, so bytes written during the copy are taken next call.
     """
     lock = dst.with_name(dst.name + ".lock")  # not *.jsonl: no glob picks it up
-    with open(lock, "a") as lk:
+    with open(lock, "a", encoding="utf-8", newline="\n") as lk:
         oscompat.lock(lk.fileno())
         return _mirror_locked(src, dst)
 

@@ -41,6 +41,7 @@ import threading
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 # Methods that must NEVER be reachable through the relay. Each one is live on the
 # gateway and each one is destructive or authority-widening.
@@ -299,4 +300,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+    import oscompat
+    oscompat.utf8_stdio()
     raise SystemExit(main())

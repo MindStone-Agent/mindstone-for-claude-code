@@ -69,7 +69,7 @@ def write_cursor(cfg: SynapseConfig, channel: str, cursor: str) -> None:
     data[channel] = cursor
     # Atomic write so concurrent hooks don't truncate each other.
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, sort_keys=True, indent=2), encoding="utf-8")
+    tmp.write_text(json.dumps(data, sort_keys=True, indent=2), encoding="utf-8", newline="\n")
     os.replace(tmp, path)
     try:
         os.chmod(path, 0o600)

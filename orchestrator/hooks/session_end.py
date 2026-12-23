@@ -36,6 +36,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from claude_dirs import config_dir, find_transcript, project_dir_names
+from textclean import read_user_text
 from transcript_mirror import mirror
 
 # Compute paths relative to this script's location.
@@ -247,7 +248,7 @@ STATE_PATH = ORCHESTRATOR_DIR / ".memory-index-state.json"
 
 def _memory_body_hash(path: Path) -> str:
     """Hash the file with volatile frontmatter counter lines stripped."""
-    text = path.read_text(encoding="utf-8")
+    text = read_user_text(path)
     m = re.match(r"---\n(.*?)\n---\n(.*)", text, re.DOTALL)
     if m:
         fm = "\n".join(
@@ -260,7 +261,7 @@ def _memory_body_hash(path: Path) -> str:
 
 def _load_index_state() -> dict:
     try:
-        return json.loads(STATE_PATH.read_text())
+        return json.loads(STATE_PATH.read_text(encoding="utf-8"))
     except Exception:
         return {}
 
@@ -268,7 +269,7 @@ def _load_index_state() -> dict:
 def _save_index_state(state: dict) -> None:
     try:
         tmp = STATE_PATH.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(state, indent=0, sort_keys=True))
+        tmp.write_text(json.dumps(state, indent=0, sort_keys=True), encoding="utf-8", newline="\n")
         tmp.replace(STATE_PATH)
     except Exception as e:
         print(f"[session_end] Could not save memory-index state: {e}", file=sys.stderr)
@@ -548,7 +549,7 @@ def _bump_memory_hits(path: Path, today: str) -> bool:
     Returns True if the file was modified.
     """
     try:
-        text = path.read_text()
+        text = read_user_text(path)
     except Exception:
         return False
     if not text.startswith("---\n"):
@@ -585,7 +586,7 @@ def _bump_memory_hits(path: Path, today: str) -> bool:
     new_fm = "\n".join(new_lines)
     new_text = f"---\n{new_fm}\n---\n{body}"
     try:
-        path.write_text(new_text)
+        path.write_text(new_text, encoding="utf-8", newline="\n")
         return True
     except Exception:
         return False
@@ -803,4 +804,6 @@ def main():
             sys.exit(1)
 
 if __name__ == "__main__":
+    import oscompat
+    oscompat.utf8_stdio()
     main()

@@ -48,7 +48,7 @@ def memory_files(mem: Path) -> None:
     files = [p for p in sorted(mem.glob("*.md")) if p.name != "MEMORY.md"]
     crit, ever, crit_bytes = 0, 0, 0
     for p in files:
-        text = p.read_text(errors="replace")
+        text = p.read_text(encoding="utf-8", errors="replace")
         m = FRONTMATTER.match(text)
         fm = m.group(1) if m else ""
         if flag(fm, "critical"):
@@ -62,7 +62,7 @@ def memory_files(mem: Path) -> None:
 
 def load(transcript: Path) -> list[dict]:
     out = []
-    with transcript.open(errors="replace") as f:
+    with transcript.open(encoding="utf-8", errors="replace") as f:
         for line in f:
             if '"attachment"' not in line and '"compact_boundary"' not in line:
                 continue
@@ -176,7 +176,7 @@ def memory_index(mem: Path, atts: list[dict]) -> str:
     if not idx.exists():
         print(f"   {idx}: none")
     else:
-        disk = idx.read_text(errors="replace")
+        disk = idx.read_text(encoding="utf-8", errors="replace")
         print(f"   {idx}: {len(disk.splitlines())} lines, {kb(len(disk.encode()))} on disk")
         same = [(pth, c) for pth, c in instr if os.path.realpath(pth) == os.path.realpath(idx)]
         if same:
@@ -287,7 +287,7 @@ def duplicates(mem: Path) -> None:
     if not idx.exists():
         print("   none in the memory dir")
         return
-    lines = idx.read_text(errors="replace").splitlines()
+    lines = idx.read_text(encoding="utf-8", errors="replace").splitlines()
     heads = [l.strip() for l in lines if l.startswith("#")]
     dup_heads = sorted({h for h in heads if heads.count(h) > 1})
     links = re.findall(r"\]\(([^)]+\.md)\)", "\n".join(lines))
@@ -325,7 +325,7 @@ def emitted_text(persisted: bool, text: str) -> str | None:
     m = SAVED_PATH.search(text)
     if not m or not Path(m.group(1)).is_file():
         return None
-    return Path(m.group(1)).read_text(errors="replace")
+    return Path(m.group(1)).read_text(encoding="utf-8", errors="replace")
 
 
 def critical_sweep(mem: Path, atts: list[dict], instructions: list[str], why_unknown: tuple[str, list[str]]) -> None:
@@ -337,7 +337,7 @@ def critical_sweep(mem: Path, atts: list[dict], instructions: list[str], why_unk
     for p in sorted(mem.glob("*.md")):
         if p.name == "MEMORY.md":
             continue
-        m = FRONTMATTER.match(p.read_text(errors="replace"))
+        m = FRONTMATTER.match(p.read_text(encoding="utf-8", errors="replace"))
         fm = m.group(1) if m else ""
         if flag(fm, "critical"):
             crit += 1
@@ -404,4 +404,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    import oscompat
+    oscompat.utf8_stdio()
     sys.exit(main())

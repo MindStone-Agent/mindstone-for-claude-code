@@ -489,11 +489,13 @@ def main() -> int:
         args.json.write_text(json.dumps(
             {"k": args.k, "seed": SEED, "n_memories": len(mems), "bands": bands,
              "negative_ceiling": neg_ceiling, "positive_floor": pos_floor, "margin": margin},
-            indent=2))
+            indent=2), encoding="utf-8", newline="\n")
         print(f"\nreport -> {args.json}")
 
     return rc
 
 
 if __name__ == "__main__":
+    import oscompat
+    oscompat.utf8_stdio()
     sys.exit(main())

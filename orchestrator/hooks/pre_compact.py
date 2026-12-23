@@ -38,6 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from claude_dirs import config_dir, newest_transcript, project_dir_names
+from textclean import read_user_text
 from transcript_mirror import mirror
 
 HOOK_FILE = Path(__file__).resolve()
@@ -179,7 +180,7 @@ def _refresh_handoff_tail(tp: Path) -> bool:
     if not tail:
         return False
     try:
-        existing = HANDOFF_PATH.read_text() if HANDOFF_PATH.exists() else ""
+        existing = read_user_text(HANDOFF_PATH) if HANDOFF_PATH.exists() else ""
     except Exception:
         existing = ""
     # strip any prior RECENT TAIL section so it doesn't accumulate across compactions
@@ -193,7 +194,7 @@ def _refresh_handoff_tail(tp: Path) -> bool:
     new = existing.rstrip() + "\n\n" + tail + "\n"
     try:
         HANDOFF_PATH.parent.mkdir(parents=True, exist_ok=True)
-        HANDOFF_PATH.write_text(new)
+        HANDOFF_PATH.write_text(new, encoding="utf-8", newline="\n")
         return True
     except Exception as e:
         print(f"[pre_compact] handoff tail write failed ({e})", file=sys.stderr)
@@ -228,4 +229,6 @@ def main():
 
 
 if __name__ == "__main__":
+    import oscompat
+    oscompat.utf8_stdio()
     main()
