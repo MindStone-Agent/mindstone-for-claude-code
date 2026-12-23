@@ -19,7 +19,7 @@ import pytest
 ORCH = Path(__file__).resolve().parents[1]
 ENGINE = [ORCH / d for d in ("hooks", "fleet", "integrations", "runbooks")] + [ORCH.parent / "synapse"]
 SOURCES = sorted(p for d in ENGINE for p in d.rglob("*.py"))
-ENTRY_POINTS = [p for p in SOURCES if p.parent.name in ("hooks", "runbooks")
+ENTRY_POINTS = [p for p in SOURCES if p.parent.name in ("hooks", "runbooks", "fleet")
                 and "if __name__ ==" in p.read_text(encoding="utf-8")]
 TEXT = "— café “hi” 🐧"
 
@@ -71,9 +71,10 @@ def test_there_are_sources_to_check():
 
 # ---------------------------------------------------------------- stdin, stdout and stderr
 
-@pytest.mark.parametrize("path", [p for p in ENTRY_POINTS if p.stem not in ("embedder", "vectorstore")], ids=lambda p: p.stem)
+@pytest.mark.parametrize("path", [p for p in ENTRY_POINTS if p.stem not in ("embedder", "vectorstore", "statusline")],
+                         ids=lambda p: p.stem)
 def test_every_script_sets_its_streams_first(path):
-    """(embedder and vectorstore only have a developer's smoke test there.)"""
+    """(embedder and vectorstore only have a developer's smoke test there; statusline reads and writes bytes.)"""
     main = next(n for n in ast.parse(path.read_text(encoding="utf-8")).body
                 if isinstance(n, ast.If) and "__name__" in ast.unparse(n.test))
     calls = [ast.unparse(n) for n in main.body if not isinstance(n, (ast.Import, ast.ImportFrom))
@@ -112,6 +113,22 @@ def test_the_synapse_command_prints_a_message_with_an_emoji():
     assert (r.returncode, r.stdout.decode("utf-8").strip()) == (0, TEXT), r.stderr
 
 
+def test_an_event_with_an_emoji_still_releases_the_fleet_claim(tmp_path):
+    (tmp_path / "fleet-sessions").mkdir()
+    (tmp_path / "plumb.token").write_text("t\n", encoding="utf-8", newline="\n")
+    claims = tmp_path / "fleet-sessions" / "plumb"
+    claims.write_text("s1\n", encoding="utf-8", newline="\n")
+    toml = tmp_path / "synapse.toml"
+    toml.write_text('[synapse]\nbase_url = "http://127.0.0.1:9"\nhandle = "plumb"\n[fleet]\nenabled = true\n',
+                    encoding="utf-8", newline="\n")
+    env = {k: v for k, v in ANSI.items() if not k.startswith("MS4CC_")}
+    env |= {"MS4CC_SYNAPSE_TOML": str(toml), "MS4CC_SYNAPSE_HOME": str(tmp_path), "MS4CC_FLEET_INLINE": "1"}
+    event = {"session_id": "s1", "hook_event_name": "SessionEnd", "reason": "other", "cwd": f"/x/{TEXT}"}
+    r = subprocess.run([sys.executable, "-B", str(ORCH / "fleet" / "report.py")], capture_output=True, env=env,
+                       input=json.dumps(event, ensure_ascii=False).encode("utf-8"), timeout=60)
+    assert r.returncode == 0 and claims.read_text(encoding="utf-8") == ""
+
+
 # ---------------------------------------------------------------- the real hooks, default settings
 
 @pytest.fixture
@@ -135,7 +152,8 @@ def store(tmp_path):
 
 
 def run_hook(orch: Path, name: str, payload: dict) -> str:
-    """Run it where pipes are not UTF-8 (ANSI), as on Windows by default."""
+    """Run it where pipes are not UTF-8 (ANSI), as on Windows by default. Files opened without an
+    encoding still use this machine's default: only Windows and the source check catch those."""
     env = {k: v for k, v in ANSI.items() if k != "CLAUDE_CODE_SESSION_ID"}
     env |= {"CLAUDE_CONFIG_DIR": str(orch.parent / "claude"), "EMBEDDER_BASE_URL": "http://127.0.0.1:9/v1"}
     r = subprocess.run([sys.executable, "-B", str(orch / "hooks" / name)], capture_output=True, env=env, cwd=orch.parent,
@@ -195,6 +213,38 @@ def test_session_start_reads_a_file_saved_in_cp1252(store, name):
     assert "DEGRADED BOOT" not in context
 
 
+def test_session_start_reads_a_handoff_saved_in_cp1252(store):
+    (store / "transcripts" / ".handoff.md").write_bytes("# Handoff\nRIGHT NOW — café\n".encode("cp1252"))
+    out = json.loads(run_hook(store, "session_start.py", {"session_id": "t", "source": "compact", "cwd": str(store)}))
+    assert "RIGHT NOW — café" in out["hookSpecificOutput"]["additionalContext"]
+
+
+def test_pre_compact_keeps_a_handoff_saved_in_cp1252(store):
+    transcript = store.parent / "t.jsonl"
+    said = {"type": "user", "message": {"role": "user", "content": f"please check {TEXT}"}}
+    transcript.write_text(json.dumps(said, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+    handoff = store / "transcripts" / ".handoff.md"
+    handoff.write_bytes("# Handoff\nRIGHT NOW — café\n".encode("cp1252"))
+    run_hook(store, "pre_compact.py", {"session_id": "t", "transcript_path": str(transcript), "cwd": str(store)})
+    saved = handoff.read_text(encoding="utf-8")
+    assert "RIGHT NOW — café" in saved and f"please check {TEXT}" in saved
+
+
+def test_a_log_that_is_not_text_still_boots(store):
+    """A crash can leave NULs at the end of a log, and nothing ever rewrites it."""
+    (store / "LOG.md").write_bytes("# Log\n- old — entry\n".encode("cp1252") + b"\0" * 512)
+    out = json.loads(run_hook(store, "session_start.py", {"session_id": "t", "source": "startup", "cwd": str(store)}))
+    context = out["hookSpecificOutput"]["additionalContext"]
+    assert "DEGRADED BOOT" not in context and "RECENT LOG" in context and "entry" in context
+
+
+def test_a_rule_saved_with_a_byte_order_mark_still_loads(store):
+    rule = store / "memory" / "feedback_rule_one.md"
+    rule.write_bytes(b"\xef\xbb\xbf" + rule.read_bytes())
+    out = json.loads(run_hook(store, "session_start.py", {"session_id": "t", "source": "startup", "cwd": str(store)}))
+    assert f"Always {TEXT}" in out["hookSpecificOutput"]["additionalContext"]
+
+
 def test_the_stop_hook_saves_a_cp1252_memory_as_utf8(store):
     memory = store / "memory" / "feedback_rule_one.md"
     as_cp1252(memory)
@@ -216,3 +266,35 @@ def test_read_user_text(tmp_path):
     f.write_bytes("— UTF-16".encode("utf-16"))
     with pytest.raises(UnicodeDecodeError):
         read_user_text(f)
+
+
+def test_read_user_text_uses_this_machines_old_code_page(tmp_path, monkeypatch):
+    sys.path.insert(0, str(ORCH / "hooks"))
+    import textclean
+    monkeypatch.setattr(textclean, "_LEGACY", "cp1251")
+    f = tmp_path / "f"
+    f.write_bytes("Правило — всегда\n".encode("cp1251"))
+    assert textclean.read_user_text(f) == "Правило — всегда\n"
+
+
+@pytest.mark.parametrize("code_page, codec", [(1251, "cp1251"), (932, "cp932"), (65001, "cp1252"), (99999, "cp1252")])
+def test_the_old_code_page_is_the_one_windows_reports(monkeypatch, code_page, codec):
+    """65001 is UTF-8, which has been tried by then; 99999 is one Python doesn't know."""
+    import ctypes
+    import types
+    sys.path.insert(0, str(ORCH / "hooks"))
+    import textclean
+    windll = types.SimpleNamespace(kernel32=types.SimpleNamespace(GetACP=lambda: code_page))
+    monkeypatch.setattr(ctypes, "windll", windll, raising=False)
+    monkeypatch.setattr(textclean, "WINDOWS", True)
+    assert textclean._legacy_codec() == codec
+
+
+def test_the_frontmatter_migration_reads_a_file_saved_in_cp1252(tmp_path):
+    memory = tmp_path / "feedback_old.md"
+    memory.write_bytes("---\nname: old\ndescription: a — b\n---\n\nBody — café\n".encode("cp1252"))
+    code = ("import sys; from pathlib import Path; sys.path[:0] = sys.argv[1:3]\n"
+            "import migrate_frontmatter as m; m.migrate(Path(sys.argv[3]))")
+    r = subprocess.run([sys.executable, "-B", "-c", code, str(ORCH / "hooks"), str(ORCH / "runbooks"), str(memory)],
+                       capture_output=True, env=ANSI)
+    assert r.returncode == 0 and "Body — café" in memory.read_text(encoding="utf-8"), r.stderr

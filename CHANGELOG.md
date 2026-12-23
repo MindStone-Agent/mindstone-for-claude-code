@@ -102,8 +102,9 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   names its encoding, writes keep `\n`, and each script's entry point sets UTF-8 on its own streams.
   `test_utf8_everywhere.py` checks the source on every platform and runs the real hooks on a store
   with dashes, quotes and an emoji.
-  Files already saved in Windows' old encoding (identity, user, log, handoff and memory files) are
-  still read, and a memory file is saved as UTF-8 the next time a hook updates it.
+  Files already saved in this machine's old code page (identity, user, log, handoff and memory files)
+  are still read, and a memory file is saved as UTF-8 the next time a hook updates it. A memory saved
+  with a byte order mark is read too, and a LOG.md damaged by a crash doesn't stop SessionStart.
   Thanks to @poncema4 for this fix.
 - **`/checkpoint` never prints OK when something was not indexed** (#189). The verdict looked only at
   whether the transcript pass returned a count, and a failed pass returns 0, the same as "nothing
