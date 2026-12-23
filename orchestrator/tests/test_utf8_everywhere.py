@@ -243,12 +243,13 @@ def test_pre_compact_keeps_a_handoff_saved_in_cp1252(store):
     assert "RIGHT NOW — café" in saved and f"please check {TEXT}" in saved
 
 
+@western
 @pytest.mark.parametrize("name", ["IDENTITY.md", "USER.md", "LOG.md"])
 def test_a_file_a_crash_ended_in_nuls_still_boots(store, name):
-    (store / name).write_bytes("# Old — text\nstill here\n".encode("cp1252") + b"\0" * 512)
+    (store / name).write_bytes("# Old — text\n".encode("cp1252") + b"\0" * 512)
     out = json.loads(run_hook(store, "session_start.py", {"session_id": "t", "source": "startup", "cwd": str(store)}))
     context = out["hookSpecificOutput"]["additionalContext"]
-    assert "DEGRADED BOOT" not in context and "still here" in context
+    assert "DEGRADED BOOT" not in context and "Old — text" in context and "\0" not in context
 
 
 def test_pre_compact_sets_aside_a_handoff_it_cannot_read(store):
@@ -259,8 +260,24 @@ def test_pre_compact_sets_aside_a_handoff_it_cannot_read(store):
     written = "# Handoff\nRIGHT NOW\n".encode("utf-16")
     handoff.write_bytes(written)
     run_hook(store, "pre_compact.py", {"session_id": "t", "transcript_path": str(transcript), "cwd": str(store)})
-    assert "please check" in handoff.read_text(encoding="utf-8")
+    new = handoff.read_text(encoding="utf-8")
+    assert "please check" in new and ".handoff.unreadable.md" in new, "the next session must be told where it is"
     assert (store / "transcripts" / ".handoff.unreadable.md").read_bytes() == written
+
+
+def test_pre_compact_leaves_a_handoff_it_cannot_open(tmp_path, monkeypatch):
+    sys.path.insert(0, str(ORCH / "hooks"))
+    import pre_compact
+    handoff = tmp_path / ".handoff.md"
+    handoff.write_text("RIGHT NOW\n", encoding="utf-8", newline="\n")
+
+    def locked(path):
+        raise PermissionError(13, "sharing violation")
+    monkeypatch.setattr(pre_compact, "HANDOFF_PATH", handoff)
+    monkeypatch.setattr(pre_compact, "_recent_tail", lambda tp: "tail")
+    monkeypatch.setattr(pre_compact, "read_user_text", locked)
+    assert pre_compact._refresh_handoff_tail(tmp_path / "t.jsonl") is False
+    assert handoff.read_text(encoding="utf-8") == "RIGHT NOW\n"
 
 
 def test_a_log_that_is_not_text_still_boots(store):
