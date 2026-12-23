@@ -35,7 +35,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from claude_dirs import config_dir, newest_transcript, project_dir_names
+from claude_dirs import config_dir, find_transcript, project_dir_names
 from transcript_mirror import mirror
 
 # Compute paths relative to this script's location.
@@ -93,16 +93,18 @@ def resolve_session_path(hook_input: dict, args: argparse.Namespace | None = Non
     Resolution order for the session id: --session-id flag → hook stdin JSON.
     Resolution order for the project dir: --cwd flag, which is final (it says
     which project is meant); without it, hook stdin JSON → process cwd → the
-    install root derived from THIS SCRIPT's location (orchestrator/..). The last one kills the wrong-cwd failure class: a
-    /checkpoint step 7 (or any manual invocation) run from some other
-    directory used to look in the wrong ~/.claude/projects/<escaped> dir and
-    silently find nothing (Hearth, #devops 2026-06-10).
+    install root derived from THIS SCRIPT's location (orchestrator/..). The
+    last one kills the wrong-cwd failure class: a /checkpoint step 7 (or any
+    manual invocation) run from some other directory used to look in the wrong
+    ~/.claude/projects/<escaped> dir and silently find nothing (Hearth,
+    #devops 2026-06-10).
     """
     session_id = requested_session_id(hook_input, args)
 
     cwd_candidates = []
     if args and args.cwd:
-        cwd_candidates.append(os.path.abspath(args.cwd))
+        # As given and with links resolved: two spellings of the one project it names.
+        cwd_candidates += dict.fromkeys((os.path.abspath(args.cwd), os.path.realpath(args.cwd)))
     else:
         if hook_input.get("cwd"):
             cwd_candidates.append(hook_input["cwd"])
@@ -139,36 +141,11 @@ def resolve_session_path(hook_input: dict, args: argparse.Namespace | None = Non
         return None
 
     # ---- Pass 2: no session id (manual invocation, e.g. /checkpoint). ---
-    # Most recent .jsonl in the first candidate project dir that has one.
-    for cwd in cwd_candidates:
-        for name in project_dir_names(cwd):
-            if newest := newest_transcript(CLAUDE_PROJECTS_DIR / name, cwd):
-                return newest
-
-    # ---- Pass 3: ANCESTOR project dirs, before any global guess. -----------
-    # Claude Code keys the project dir on the directory the session was LAUNCHED
-    # from, not the project being worked in. Launching from $HOME and working in
-    # ~/Projects/<repo> puts every transcript under `-Users-<user>/` while
-    # `-Users-<user>-Projects-<repo>/` exists holding nothing.
-    #
-    # So the launch dir is usually an ANCESTOR of the working dir, which makes
-    # this a derivation rather than a guess: walk each candidate's parents and
-    # look there. Observed live 2026-08-26 -- /checkpoint step 7 (invoked with
-    # `< /dev/null`, hence no session id) failed outright while a 611 MB
-    # transcript sat under the parent dir.
-    seen: set[Path] = set()
-    for cwd in cwd_candidates:
-        for ancestor in Path(cwd).parents:
-            for project_dir in (CLAUDE_PROJECTS_DIR / n for n in project_dir_names(ancestor)):
-                if project_dir in seen or not project_dir.exists():
-                    continue
-                seen.add(project_dir)
-                if newest := newest_transcript(project_dir, ancestor):
-                    return newest
-
-    # No guess past this point. The newest transcript of ANY project used to be taken
-    # here with a warning, which archived and embedded another project's session (#184).
-    return None
+    # The newest transcript of the first candidate that has one, then of the folders above
+    # them: a session launched from $HOME while working in ~/Projects/<repo> is under
+    # `-Users-<user>/` (observed live 2026-08-26). The newest transcript of ANY project used
+    # to be the last resort, which archived and embedded another project's session (#184).
+    return find_transcript(CLAUDE_PROJECTS_DIR, cwd_candidates)
 
 # ---------------------------------------------------------------------------
 # Archive

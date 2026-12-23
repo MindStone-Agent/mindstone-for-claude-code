@@ -213,3 +213,78 @@ def test_a_session_started_above_the_explicit_cwd_is_used(elsewhere):
     assert r.returncode == 0, r.stderr
     archived = list((engine / "transcripts").glob("*.jsonl"))
     assert [p.name for p in archived] == ["parents.jsonl"] and archived[0].read_bytes() == parents.read_bytes()
+
+
+# ---------------------------------------------------------------- look-alikes that are harder to tell apart
+
+@pytest.fixture
+def cased(tmp_path):
+    """my_app and My.App, whose folders are one folder on a volume that ignores letter case."""
+    (tmp_path / "PROBE").mkdir()
+    if not (tmp_path / "probe").exists():
+        pytest.skip("this volume tells letter case apart")
+    for name in ("my_app", "My.App"):
+        (tmp_path / name).mkdir()
+    folder = claude_dirs.project_dir_names(tmp_path / "my_app")[0]
+    _session(tmp_path / "config", folder, "theirs", tmp_path / "My.App", 3_000_000)
+    return tmp_path, folder
+
+
+def test_a_lookalike_in_other_letter_case_is_not_taken(cased):
+    root, folder = cased
+    where = root / "config" / "projects" / folder
+    assert claude_dirs.newest_transcript(where, root / "my_app") is None
+    mine = _session(root / "config", folder, "mine", root / "my_app", 1_000_000)
+    assert claude_dirs.newest_transcript(where, root / "my_app") == mine
+
+
+def test_this_projects_session_recorded_in_other_letter_case_is_its_own(cased):
+    root, folder = cased
+    mine = _session(root / "config", folder, "mine", root / "MY_APP", 1_000_000)
+    assert claude_dirs.newest_transcript(mine.parent, root / "my_app") == mine
+
+
+@pytest.mark.parametrize("opening", ["one record over 1 MiB", "60 short records"])
+def test_a_lookalike_is_recognised_however_its_transcript_opens(twins, opening):
+    tmp_path, _, _, theirs = twins
+    head = [{"type": "user", "image": "A" * (1 << 20), "cwd": str(tmp_path / "my-app")}] if "MiB" in opening else (
+        [{"type": "summary"}] * 60 + [{"type": "user", "cwd": str(tmp_path / "my-app")}])
+    theirs.write_text("".join(json.dumps(r) + "\n" for r in head))
+    assert claude_dirs.newest_transcript(theirs.parent, tmp_path / "my_app") is None
+
+
+def _link(link: Path, target: Path) -> None:
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))  # a symlink needs a privilege there
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+@pytest.mark.parametrize("recorded", ["target", "link"])
+def test_an_explicit_cwd_that_is_a_link_finds_its_project(elsewhere, recorded):
+    engine, project, _ = elsewhere
+    link = engine.parents[1] / "a-link"
+    _link(link, project)
+    started = project if recorded == "target" else link
+    _session(engine.parents[1] / "config", claude_dirs.project_dir_names(started)[0], "mine", started, 1_000_000)
+    r = _run_session_end(engine, engine.parent, args=["--cwd", str(link)])
+    assert r.returncode == 0, r.stderr
+    assert [p.name for p in (engine / "transcripts").glob("*.jsonl")] == ["mine.jsonl"]
+
+
+def _context_report(root: Path, cwd: Path, *args: str):
+    return subprocess.run([sys.executable, "-B", str(HOOKS.parent / "runbooks" / "context_report.py"), *args], cwd=cwd,
+                          env=os.environ | {"CLAUDE_CONFIG_DIR": str(root / "config"), "PYTHONUTF8": "1"},
+                          capture_output=True, encoding="utf-8")
+
+
+def test_the_context_report_never_measures_another_projects_session(twins):
+    tmp_path, config, shared, theirs = twins
+    r = _context_report(tmp_path, tmp_path / "my_app")
+    assert r.returncode == 2 and "no transcript for" in r.stderr and "transcript:" not in r.stdout, r.stderr
+    _session(config, claude_dirs.project_dir_names(tmp_path)[0], "above", tmp_path, 1_000_000)
+    r = _context_report(tmp_path, tmp_path / "my_app")
+    assert r.returncode == 0 and "transcript: above.jsonl" in r.stdout, r.stderr
+    r = _context_report(tmp_path, tmp_path / "my_app", "--project-dir", str(theirs.parent))
+    assert r.returncode == 0 and "transcript: theirs.jsonl" in r.stdout, r.stderr

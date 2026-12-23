@@ -64,10 +64,18 @@ def project_dir_names(root: Path | str) -> list[str]:
 
 
 def _started_in(transcript: Path) -> str | None:
-    """The folder the session was started in: the first "cwd" its transcript records, or None."""
+    """The folder the session was started in: the first "cwd" its transcript records, or None.
+
+    Reads whole lines: a first prompt with a pasted image is one line of several MiB, and cutting it
+    lost the cwd. Stops after 50 lines and 1 MiB, both, so a resumed session that opens with many
+    short summary lines is still read far enough."""
     try:
         with transcript.open("rb") as f:
-            for line in f.read(1 << 20).split(b"\n"):
+            size = 0
+            for n, line in enumerate(f):
+                if n >= 50 and size >= 1 << 20:
+                    break
+                size += len(line)
                 try:
                     cwd = json.loads(line).get("cwd")
                 except (ValueError, AttributeError):
@@ -79,22 +87,40 @@ def _started_in(transcript: Path) -> str | None:
     return None
 
 
+def _same_folder(a: Path | str, b: Path | str) -> bool:
+    """One folder under two spellings: a link, or other letter case where the volume ignores case.
+    A folder that is gone can only be compared by its spelling."""
+    if os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b)):
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except (OSError, ValueError):
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
 def newest_transcript(folder: Path, project: Path | str) -> Path | None:
     """The most recent transcript in `folder` that isn't another project's.
 
-    Claude Code gives my_app, my.app and my-app the same folder. So a transcript is passed over when
-    it says it started in a different project whose path gets this same name. One that names no
-    folder, or a folder with some other name (the session moved, or a link), still counts."""
-    def key(path: Path | str) -> str:
-        return os.path.normcase(os.path.realpath(path))
-
-    here = {os.path.normcase(os.path.normpath(project)), key(project)}
-    name = project_dir_names(project)[0]
+    Claude Code gives my_app, my.app and my-app the same folder, and My.App too where the volume
+    ignores letter case. So a transcript is passed over when it says it started in a different
+    project whose path gets this same name. One that names no folder, or a folder with some other
+    name (the session moved), still counts."""
+    name = project_dir_names(project)[0].casefold()
     found = sorted(folder.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
     for transcript in found:
         cwd = _started_in(transcript)
-        if cwd is None or os.path.normcase(os.path.normpath(cwd)) in here or key(cwd) in here:
+        if cwd is None or _same_folder(cwd, project) or project_dir_names(cwd)[0].casefold() != name:
             return transcript
-        if project_dir_names(cwd)[0] != name:
-            return transcript
+    return None
+
+
+def find_transcript(projects: Path, cwds: list[str]) -> Path | None:
+    """The newest transcript of the first of `cwds` that has one, then of the folders above them.
+
+    Claude Code names the folder after the directory a session was LAUNCHED in, which is often above
+    the one being worked in. Never another project's: with nothing here, the answer is None."""
+    for folder in [*cwds, *(a for cwd in cwds for a in Path(cwd).parents)]:
+        for name in project_dir_names(folder):
+            if newest := newest_transcript(projects / name, folder):
+                return newest
     return None

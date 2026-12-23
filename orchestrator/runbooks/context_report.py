@@ -28,7 +28,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
-from claude_dirs import cc_sanitize, config_dir  # noqa: E402
+from claude_dirs import cc_sanitize, config_dir, find_transcript  # noqa: E402
 
 PERSISTED = re.compile(r"\A\s*<persisted-output>\s*Output too large \(([\d.]+)\s*(KB|MB|B)\)")
 CUT = re.compile(r"Only part of it was loaded: (\d+) of (\d+) lines were cut off, starting at line (\d+)")
@@ -375,7 +375,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--project-dir", help="Claude Code's transcript dir, ~/.claude/projects/<escaped cwd> (not the repo); default from the cwd")
     ap.add_argument("--memory-dir", help="the memory dir whose MEMORY.md to measure; default <project dir>/memory")
-    ap.add_argument("--transcript", help="a session .jsonl; default the newest in the project dir")
+    ap.add_argument("--transcript", help="a session .jsonl; default the newest of this project, or of a folder above it")
     ap.add_argument("--rule", action="append", default=[], help="a load-bearing rule, verbatim; repeatable")
     a = ap.parse_args()
     # Claude Code names a project dir after the cwd with every non-alphanumeric character as "-".
@@ -384,16 +384,13 @@ def main() -> int:
     if a.transcript:
         tr = Path(a.transcript)
     else:
-        cands = sorted(proj.glob("*.jsonl"), key=lambda p: p.stat().st_mtime)
-        if not cands:
-            # Sessions started from another directory (the home dir, say) live under another project
-            # dir: fall back to the newest transcript anywhere, and say so.
-            cands = sorted((config_dir() / "projects").glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime)
-            if not cands:
-                print(f"no transcript in {proj} or any other project dir", file=sys.stderr)
-                return 2
-            print(f"(no transcript in {proj}; using the newest one anywhere: pass --transcript to choose)")
-        tr = cands[-1]
+        # A named project dir holds only its own; from the cwd, the same search as the checkpoint.
+        tr = (max(proj.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, default=None) if a.project_dir
+              else find_transcript(config_dir() / "projects", [os.getcwd()]))
+        if not tr:
+            where = proj if a.project_dir else f"{os.getcwd()} or a folder above it"
+            print(f"no transcript for {where}; pass --transcript or --project-dir", file=sys.stderr)
+            return 2
     print(f"transcript: {tr.name}\nmemory dir: {mem}\n")
     memory_files(mem)
     atts = load(tr)

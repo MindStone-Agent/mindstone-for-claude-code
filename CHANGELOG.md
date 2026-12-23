@@ -55,7 +55,13 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   session id then took the most recent transcript of any project. They also ignored
   `CLAUDE_CONFIG_DIR`. `hooks/claude_dirs.py` now holds the one lookup SessionStart already had
   right, and every hook and `context_report.py` use it. `my_app` and `my-app` share one folder in
-  Claude Code, so a transcript that says it started in the other one is passed over.
+  Claude Code, and so do `my_app` and `My.App` where the volume ignores letter case, so a
+  transcript that says it started in the other one is passed over. `context_report.py` no longer
+  falls back to the newest transcript of any project, and `/end-session` lets the script find the
+  session.
+  **Existing installs:** if your project's path has a dot, an underscore or a space, or you're on
+  Windows, earlier checkpoints may have archived other projects' sessions. Check
+  `orchestrator/transcripts/` and remove any that aren't yours, and their chunks in `vectors.db`.
   With no session id and no transcript for the project or a folder above it, `/checkpoint` now
   fails and says what to pass. It used to warn, archive the newest transcript of any project and
   print OK. An explicit `--cwd` is final: the current folder and the install folder aren't tried.

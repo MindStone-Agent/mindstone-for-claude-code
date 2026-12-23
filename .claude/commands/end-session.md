@@ -41,34 +41,25 @@ Quick judgment: was there meaningful work this session that hasn't been checkpoi
 
 When in doubt, lean toward running `/checkpoint`. Over-checkpointing is cheaper than missing reflective synthesis on a session that mattered.
 
-### Step 2 — Find the current session JSONL
-
-The current session's JSONL lives at `~/.claude/projects/<escaped-cwd>/<session-uuid>.jsonl`. CWD escape rule: replace `/` with `-`. Find the most recent JSONL in that directory:
+### Step 2 — Archive the session
 
 ```bash
-ls -t ~/.claude/projects/$(pwd | sed 's|/|-|g')/*.jsonl 2>/dev/null | head -1
+orchestrator/.venv/bin/python orchestrator/hooks/session_end.py --cwd "$(pwd)" < /dev/null
 ```
 
-The filename is `<session-uuid>.jsonl` — extract the UUID.
+Run it from the project's folder. The script finds the session itself: the newest transcript of this project, or of a folder above it, and never another project's. Don't work out the transcript's folder by hand; Claude Code's naming has more rules than replacing `/` with `-`. If you know the session's id, pass `--session-id <UUID>` as well.
 
-### Step 3 — Invoke session_end.py with the resolved session ID
+If it prints `[session_end] FAILED`, nothing was archived. The message says what to pass.
 
-```bash
-echo '{"session_id": "<UUID>", "cwd": "<absolute-path-to-cwd>"}' | \
-  orchestrator/.venv/bin/python orchestrator/hooks/session_end.py
-```
-
-(The hook's fallback path will work even without `session_id` if you pass only `cwd`, since I fixed the Python precedence bug on 2026-04-26 — but explicit is better than implicit. Pass the UUID.)
-
-### Step 4 — Verify the archive
+### Step 3 — Verify the archive
 
 Two checks:
 
 1. New file in `orchestrator/transcripts/`:
 ```bash
-ls -t orchestrator/transcripts/*.jsonl | head -1
+ls -lt orchestrator/transcripts/*.jsonl | head -1
 ```
-The most recent should be today's date + the session UUID.
+The most recent should be named after the session UUID and have today's date.
 
 2. New auto-archive entry in `LOG.md`:
 ```bash
@@ -76,7 +67,7 @@ tail -5 orchestrator/LOG.md
 ```
 Should show `### Auto-archive — <ISO timestamp>` with chunk + hit counts.
 
-### Step 5 — Confirm to user
+### Step 4 — Confirm to user
 
 Brief one-line confirmation: *"Session archived. <N> chunks vectorized, <M> hits incremented. Safe to /exit."*
 
