@@ -114,6 +114,7 @@ def test_the_synapse_command_prints_a_message_with_an_emoji():
 
 
 def test_an_event_with_an_emoji_still_releases_the_fleet_claim(tmp_path):
+    pytest.importorskip("tomllib")  # Fleet is off on Python 3.10
     (tmp_path / "fleet-sessions").mkdir()
     (tmp_path / "plumb.token").write_text("t\n", encoding="utf-8", newline="\n")
     claims = tmp_path / "fleet-sessions" / "plumb"
@@ -197,11 +198,21 @@ def test_pre_compact_writes_a_handoff_session_start_can_read(store):
 
 # ---------------------------------------------------------------- files saved before everything was UTF-8
 
+def _reads_cp1252() -> bool:
+    sys.path.insert(0, str(ORCH / "hooks"))
+    from textclean import _legacy_codec
+    return _legacy_codec() == "cp1252"
+
+
+western = pytest.mark.skipif(not _reads_cp1252(), reason="this machine's old code page isn't cp1252")
+
+
 def as_cp1252(path: Path) -> None:
     """The file as Windows' old default saved it. (The emoji isn't in cp1252, so it goes.)"""
     path.write_bytes(path.read_text(encoding="utf-8").replace("🐧", "").encode("cp1252"))
 
 
+@western
 @pytest.mark.parametrize("name", ["IDENTITY.md", "USER.md", "LOG.md", "memory/feedback_rule_one.md"])
 def test_session_start_reads_a_file_saved_in_cp1252(store, name):
     as_cp1252(store / name)
@@ -213,12 +224,14 @@ def test_session_start_reads_a_file_saved_in_cp1252(store, name):
     assert "DEGRADED BOOT" not in context
 
 
+@western
 def test_session_start_reads_a_handoff_saved_in_cp1252(store):
     (store / "transcripts" / ".handoff.md").write_bytes("# Handoff\nRIGHT NOW — café\n".encode("cp1252"))
     out = json.loads(run_hook(store, "session_start.py", {"session_id": "t", "source": "compact", "cwd": str(store)}))
     assert "RIGHT NOW — café" in out["hookSpecificOutput"]["additionalContext"]
 
 
+@western
 def test_pre_compact_keeps_a_handoff_saved_in_cp1252(store):
     transcript = store.parent / "t.jsonl"
     said = {"type": "user", "message": {"role": "user", "content": f"please check {TEXT}"}}
@@ -230,9 +243,29 @@ def test_pre_compact_keeps_a_handoff_saved_in_cp1252(store):
     assert "RIGHT NOW — café" in saved and f"please check {TEXT}" in saved
 
 
+@pytest.mark.parametrize("name", ["IDENTITY.md", "USER.md", "LOG.md"])
+def test_a_file_a_crash_ended_in_nuls_still_boots(store, name):
+    (store / name).write_bytes("# Old — text\nstill here\n".encode("cp1252") + b"\0" * 512)
+    out = json.loads(run_hook(store, "session_start.py", {"session_id": "t", "source": "startup", "cwd": str(store)}))
+    context = out["hookSpecificOutput"]["additionalContext"]
+    assert "DEGRADED BOOT" not in context and "still here" in context
+
+
+def test_pre_compact_sets_aside_a_handoff_it_cannot_read(store):
+    transcript = store.parent / "t.jsonl"
+    said = {"type": "user", "message": {"role": "user", "content": "please check"}}
+    transcript.write_text(json.dumps(said) + "\n", encoding="utf-8", newline="\n")
+    handoff = store / "transcripts" / ".handoff.md"
+    written = "# Handoff\nRIGHT NOW\n".encode("utf-16")
+    handoff.write_bytes(written)
+    run_hook(store, "pre_compact.py", {"session_id": "t", "transcript_path": str(transcript), "cwd": str(store)})
+    assert "please check" in handoff.read_text(encoding="utf-8")
+    assert (store / "transcripts" / ".handoff.unreadable.md").read_bytes() == written
+
+
 def test_a_log_that_is_not_text_still_boots(store):
-    """A crash can leave NULs at the end of a log, and nothing ever rewrites it."""
-    (store / "LOG.md").write_bytes("# Log\n- old — entry\n".encode("cp1252") + b"\0" * 512)
+    """Nothing ever rewrites the log, so it would stop every session."""
+    (store / "LOG.md").write_bytes("# Log\n- old — entry\n".encode("cp1252") + b"\0" * 512 + b"- later entry\n")
     out = json.loads(run_hook(store, "session_start.py", {"session_id": "t", "source": "startup", "cwd": str(store)}))
     context = out["hookSpecificOutput"]["additionalContext"]
     assert "DEGRADED BOOT" not in context and "RECENT LOG" in context and "entry" in context
@@ -245,6 +278,7 @@ def test_a_rule_saved_with_a_byte_order_mark_still_loads(store):
     assert f"Always {TEXT}" in out["hookSpecificOutput"]["additionalContext"]
 
 
+@western
 def test_the_stop_hook_saves_a_cp1252_memory_as_utf8(store):
     memory = store / "memory" / "feedback_rule_one.md"
     as_cp1252(memory)
@@ -257,6 +291,7 @@ def test_the_stop_hook_saves_a_cp1252_memory_as_utf8(store):
     assert "hits: 1" in after and TEXT.replace("🐧", "").strip() in after
 
 
+@western
 def test_read_user_text(tmp_path):
     sys.path.insert(0, str(ORCH / "hooks"))
     from textclean import read_user_text
@@ -271,7 +306,7 @@ def test_read_user_text(tmp_path):
 def test_read_user_text_uses_this_machines_old_code_page(tmp_path, monkeypatch):
     sys.path.insert(0, str(ORCH / "hooks"))
     import textclean
-    monkeypatch.setattr(textclean, "_LEGACY", "cp1251")
+    monkeypatch.setattr(textclean, "_legacy_codec", lambda: "cp1251")
     f = tmp_path / "f"
     f.write_bytes("Правило — всегда\n".encode("cp1251"))
     assert textclean.read_user_text(f) == "Правило — всегда\n"
@@ -290,6 +325,14 @@ def test_the_old_code_page_is_the_one_windows_reports(monkeypatch, code_page, co
     assert textclean._legacy_codec() == codec
 
 
+def test_a_python_without_ctypes_still_starts_every_hook(monkeypatch):
+    """Windows can block its DLL. Every hook imports textclean, so that must not need ctypes."""
+    code = "import sys; sys.modules['ctypes'] = None; sys.path.insert(0, sys.argv[1]); import textclean; print(textclean._legacy_codec())"
+    r = subprocess.run([sys.executable, "-B", "-c", code, str(ORCH / "hooks")], capture_output=True)
+    assert (r.returncode, r.stdout.strip()) == (0, b"cp1252"), r.stderr
+
+
+@western
 def test_the_frontmatter_migration_reads_a_file_saved_in_cp1252(tmp_path):
     memory = tmp_path / "feedback_old.md"
     memory.write_bytes("---\nname: old\ndescription: a — b\n---\n\nBody — café\n".encode("cp1252"))

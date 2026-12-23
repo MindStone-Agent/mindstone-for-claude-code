@@ -181,8 +181,13 @@ def _refresh_handoff_tail(tp: Path) -> bool:
         return False
     try:
         existing = read_user_text(HANDOFF_PATH) if HANDOFF_PATH.exists() else ""
-    except Exception:
+    except Exception as e:  # not text: set it aside, never overwrite what someone wrote
         existing = ""
+        try:
+            HANDOFF_PATH.replace(HANDOFF_PATH.with_name(".handoff.unreadable.md"))
+        except OSError:
+            print(f"[pre_compact] handoff left as it is, it can't be read ({e})", file=sys.stderr)
+            return False
     # strip any prior RECENT TAIL section so it doesn't accumulate across compactions
     if RECENT_TAIL_MARKER in existing:
         existing = existing.split(RECENT_TAIL_MARKER, 1)[0].rstrip()
