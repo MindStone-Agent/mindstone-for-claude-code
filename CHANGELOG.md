@@ -57,6 +57,7 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   with dashes, quotes and an emoji.
   Files already saved in Windows' old encoding (identity, user, log, handoff and memory files) are
   still read, and a memory file is saved as UTF-8 the next time a hook updates it.
+  Thanks to @poncema4 for this fix.
 - **`/checkpoint` never prints OK when something was not indexed** (#189). The verdict looked only at
   whether the transcript pass returned a count, and a failed pass returns 0, the same as "nothing
   new". So an unreadable archive, a stopped embedding server or a memory file that couldn't be
