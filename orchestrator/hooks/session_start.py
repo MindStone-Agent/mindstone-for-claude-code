@@ -653,7 +653,10 @@ def assemble_context(active_projects: set) -> str:
 
     # --- Recent LOG tail for continuity ---
     if LOG_FILE.exists():
-        log_text = read_user_text(LOG_FILE)
+        try:
+            log_text = read_user_text(LOG_FILE)
+        except UnicodeDecodeError:  # not text (a crash can leave NULs): show what can be read
+            log_text = LOG_FILE.read_text(encoding="utf-8", errors="replace")
         lines = log_text.split("\n")
         tail = "\n".join(lines[-LOG_TAIL_LINES:])
         add(TIER_LOG, "## RECENT LOG (tail for continuity)\n" + tail, label="RECENT LOG")
@@ -1067,7 +1070,7 @@ def kick_deferred_embed() -> None:
         logf = open(log_path, "a", encoding="utf-8", newline="\n")
         try:
             subprocess.Popen(
-                [sys.executable, "-c", code],
+                [sys.executable, "-X", "utf8", "-c", code],
                 stdout=subprocess.DEVNULL, stderr=logf,
                 **oscompat.detached(),
             )
