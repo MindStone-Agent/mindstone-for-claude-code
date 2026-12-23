@@ -237,6 +237,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    import oscompat
+    oscompat.utf8_stdio()
     try:
         sys.exit(main())
     except Exception:  # a reporter must never fail the hook it rides on

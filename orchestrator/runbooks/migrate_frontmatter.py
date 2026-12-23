@@ -161,7 +161,8 @@ def format_frontmatter(fm: dict) -> str:
 
 def migrate(path: Path) -> bool:
     """Migrate one file. Returns True if changed."""
-    text = path.read_text(encoding="utf-8")
+    from textclean import read_user_text  # __main__ puts hooks/ on the path
+    text = read_user_text(path)
     fm, body = parse_frontmatter(text)
 
     name = path.name
