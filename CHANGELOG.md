@@ -48,6 +48,14 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   The transcripts aren't changed, and the snapshot keeps every old chunk.
 
 ### Fixed
+- **`/checkpoint` never prints OK when something was not indexed** (#189). The verdict looked only at
+  whether the transcript pass returned a count, and a failed pass returns 0, the same as "nothing
+  new". So an unreadable archive, a stopped embedding server or a memory file that couldn't be
+  indexed still read as `[checkpoint] OK` with exit 0. Each of those now prints `[checkpoint] DEGRADED
+  … NOT INDEXED: <what and why>`, goes in LOG.md and exits 1. A store that can't be opened is
+  reported the same way instead of ending in a traceback with no LOG entry.
+  LOG.md is written and read as UTF-8, and SessionStart still loads a log that holds entries
+  written on Windows before that.
 - **A failed embed never becomes a match** (#113, part of #111). When the embedder cannot embed
   (an Ollama outage, a rejected input) it returns a zero vector instead of raising, so no hook
   throws. A zero vector sits at similarity exactly 0.500 from every query, which passes the
