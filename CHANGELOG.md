@@ -56,6 +56,7 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   reported the same way instead of ending in a traceback with no LOG entry.
   LOG.md is written and read as UTF-8, and SessionStart still loads a log that holds entries
   written on Windows before that.
+  Thanks to @poncema4 for this fix.
 - **A failed embed never becomes a match** (#113, part of #111). When the embedder cannot embed
   (an Ollama outage, a rejected input) it returns a zero vector instead of raising, so no hook
   throws. A zero vector sits at similarity exactly 0.500 from every query, which passes the
@@ -88,6 +89,7 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   what's above that aren't searched, unless you name the home folder), `/checkpoint` now
   fails and says what to pass. It used to warn, archive the newest transcript of any project and
   print OK. An explicit `--cwd` is final: the current folder and the install folder aren't tried.
+  Thanks to @poncema4 for this fix.
 - **The hooks start on Windows.** `fcntl` doesn't exist there, and importing it at the top of a file
   stopped the file before its first line ran: SessionStart (no context), the Stop and PreCompact
   hooks (no archive, no handoff) and the Fleet reporter, which is wired to 15 events and so showed
@@ -104,6 +106,7 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
     updating.
   - **Staying fixed:** `test_windows_hooks.py` reads every engine file for POSIX-only imports, so
     one added on a Mac fails there. Tests that need uids, mode bits or `fork` skip on Windows.
+  Thanks to @poncema4 for this fix.
 - **The lines Claude Code cuts off its auto-memory index reach the session, up to 40 pages of
   them** (#181 and its follow-up). Claude Code loads only the first 200 lines or 25KB of its
   auto-memory index (`~/.claude/projects/<project>/memory/MEMORY.md`) and cuts off the rest: 7
