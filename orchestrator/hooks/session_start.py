@@ -36,6 +36,7 @@ from pathlib import Path
 # Found even when Python leaves the script's own folder off its path (PYTHONSAFEPATH, `python -P`).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oscompat  # noqa: E402
+from claude_dirs import cc_sanitize as _cc_sanitize, config_dir, project_dir_names  # noqa: E402, F401
 
 # Canonical authority base (log1p(hits) + 3*prevented) lives in memory_weight.py so
 # every substrate shares ONE hardened formula. Guarded: if the import fails we fall
@@ -1676,47 +1677,6 @@ def repo_root(start: Path) -> Path | None:
     return None
 
 
-CC_NAME_MAX = 200  # Claude Code cuts a longer folder name to this and appends a hash of the path
-_BASE36 = "0123456789abcdefghijklmnopqrstuvwxyz"
-
-
-def _cc_sanitize(path: str) -> str:
-    """Claude Code's folder name for a path under <config dir>/projects. Every UTF-16 code unit
-    that is not [A-Za-z0-9] becomes "-", so a character outside the BMP (two units) becomes "--":
-    /Users/alice/my.app -> -Users-alice-my-app. A name over CC_NAME_MAX characters is cut to
-    CC_NAME_MAX and gets "-" plus abs(h) in base 36 appended, where h is the 31-multiplier string
-    hash over the path's UTF-16 units in signed 32-bit arithmetic (JavaScript's `h = (h << 5) - h
-    + c | 0`)."""
-    raw = path.encode("utf-16-le")
-    code_units = [int.from_bytes(raw[i:i + 2], "little") for i in range(0, len(raw), 2)]
-    name = "".join(chr(u) if u < 128 and chr(u).isalnum() else "-" for u in code_units)
-    if len(name) <= CC_NAME_MAX:
-        return name
-    h = 0
-    for u in code_units:
-        h = (31 * h + u) & 0xFFFFFFFF
-    h = abs(h - (1 << 32) if h & 0x80000000 else h)
-    digits = ""
-    while True:
-        h, r = divmod(h, 36)
-        digits = _BASE36[r] + digits
-        if not h:
-            break
-    return f"{name[:CC_NAME_MAX]}-{digits}"
-
-
-def project_dir_names(root: Path) -> list[str]:
-    """The folder names to look for under <config dir>/projects: Claude Code's (_cc_sanitize),
-    then the slash-only spelling (/ -> -) when it differs and is no longer than Claude Code's cap.
-    The folders on this install only show "/" -> "-", so both spellings agree there."""
-    s = str(root)
-    names = [_cc_sanitize(s)]
-    slash = s.replace("/", "-")
-    if slash not in names and len(slash) <= CC_NAME_MAX:
-        names.append(slash)
-    return names
-
-
 def _is_file(path: Path) -> bool:
     """Path.is_file() that answers False instead of raising (a name too long for the file system,
     a NUL byte), so a lookup never puts a path in an exception, or an exception on stderr."""
@@ -1745,7 +1705,7 @@ def auto_memory_pages_registered(project: Path) -> int:
     settings files register (managed, project-local, project, user). Hooks add up across the files,
     so every file is read. 0 means settings from before the auto-memory pages: an install updated
     without re-running bootstrap, whose context pages must then carry the cut-off lines themselves."""
-    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
+    config = config_dir()
     found: set[int] = set()
     for f in (AUTO_MEMORY_MANAGED_SETTINGS, project / ".claude" / "settings.local.json",
               project / ".claude" / "settings.json", config / "settings.json"):
@@ -1785,7 +1745,7 @@ def auto_memory_index(project: Path) -> Path | None:
     memory is off or the file isn't there."""
     if os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "").strip().lower() in ("1", "true", "yes", "on"):
         return None
-    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
+    config = config_dir()
     if _claude_setting("autoMemoryEnabled", project, config) is False:
         return None
     named = os.environ.get("CLAUDE_CODE_PROJECT_DIR_NAME", "").strip()

@@ -27,6 +27,9 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+from claude_dirs import cc_sanitize, config_dir  # noqa: E402
+
 PERSISTED = re.compile(r"\A\s*<persisted-output>\s*Output too large \(([\d.]+)\s*(KB|MB|B)\)")
 CUT = re.compile(r"Only part of it was loaded: (\d+) of (\d+) lines were cut off, starting at line (\d+)")
 FRONTMATTER = re.compile(r"\A---\n(.*?)\n---", re.S)
@@ -376,7 +379,7 @@ def main() -> int:
     ap.add_argument("--rule", action="append", default=[], help="a load-bearing rule, verbatim; repeatable")
     a = ap.parse_args()
     # Claude Code names a project dir after the cwd with every non-alphanumeric character as "-".
-    proj = Path(a.project_dir) if a.project_dir else Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", os.getcwd())
+    proj = Path(a.project_dir) if a.project_dir else config_dir() / "projects" / cc_sanitize(os.getcwd())
     mem = Path(a.memory_dir) if a.memory_dir else proj / "memory"
     if a.transcript:
         tr = Path(a.transcript)
@@ -385,7 +388,7 @@ def main() -> int:
         if not cands:
             # Sessions started from another directory (the home dir, say) live under another project
             # dir: fall back to the newest transcript anywhere, and say so.
-            cands = sorted((Path.home() / ".claude" / "projects").glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime)
+            cands = sorted((config_dir() / "projects").glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime)
             if not cands:
                 print(f"no transcript in {proj} or any other project dir", file=sys.stderr)
                 return 2

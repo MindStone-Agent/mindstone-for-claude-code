@@ -35,6 +35,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from claude_dirs import config_dir, newest_transcript, project_dir_names
 from transcript_mirror import mirror
 
 # Compute paths relative to this script's location.
@@ -46,7 +47,7 @@ DB_PATH = ORCHESTRATOR_DIR / "vectors.db"
 
 # Where Claude Code stores session JSONLs.
 # Format: ~/.claude/projects/-<escaped-cwd>/<session-uuid>.jsonl
-CLAUDE_PROJECTS_DIR = Path.home() / ".claude" / "projects"
+CLAUDE_PROJECTS_DIR = config_dir() / "projects"
 
 # When invoked by the intra-session watchdog (from user_prompt_submit.py), we
 # archive only and must NOT auto-increment memory hit counters — the per-turn
@@ -111,9 +112,10 @@ def resolve_session_path(hook_input: dict, args: argparse.Namespace | None = Non
     # a DIFFERENT session's transcript and archives it while reporting success.
     if session_id:
         for cwd in cwd_candidates:
-            candidate = CLAUDE_PROJECTS_DIR / cwd.replace("/", "-") / f"{session_id}.jsonl"
-            if candidate.exists():
-                return candidate
+            for name in project_dir_names(cwd):
+                candidate = CLAUDE_PROJECTS_DIR / name / f"{session_id}.jsonl"
+                if candidate.exists():
+                    return candidate
 
         # Global scan by exact uuid across ~/.claude/projects/*/ .
         if CLAUDE_PROJECTS_DIR.exists():
@@ -134,11 +136,9 @@ def resolve_session_path(hook_input: dict, args: argparse.Namespace | None = Non
     # ---- Pass 2: no session id (manual invocation, e.g. /checkpoint). ---
     # Most recent .jsonl in the first candidate project dir that has one.
     for cwd in cwd_candidates:
-        project_dir = CLAUDE_PROJECTS_DIR / cwd.replace("/", "-")
-        if project_dir.exists():
-            jsonls = sorted(project_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-            if jsonls:
-                return jsonls[0]
+        for name in project_dir_names(cwd):
+            if newest := newest_transcript(CLAUDE_PROJECTS_DIR / name, cwd):
+                return newest
 
     # ---- Pass 3: ANCESTOR project dirs, before any global guess. -----------
     # Claude Code keys the project dir on the directory the session was LAUNCHED
@@ -154,13 +154,12 @@ def resolve_session_path(hook_input: dict, args: argparse.Namespace | None = Non
     seen: set[Path] = set()
     for cwd in cwd_candidates:
         for ancestor in Path(cwd).parents:
-            project_dir = CLAUDE_PROJECTS_DIR / str(ancestor).replace("/", "-")
-            if project_dir in seen or not project_dir.exists():
-                continue
-            seen.add(project_dir)
-            jsonls = sorted(project_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-            if jsonls:
-                return jsonls[0]
+            for project_dir in (CLAUDE_PROJECTS_DIR / n for n in project_dir_names(ancestor)):
+                if project_dir in seen or not project_dir.exists():
+                    continue
+                seen.add(project_dir)
+                if newest := newest_transcript(project_dir, ancestor):
+                    return newest
 
     # ---- Pass 4: global most-recent. A GUESS, and it says so. --------------
     # Only reached when no candidate dir and no ancestor dir holds a transcript.

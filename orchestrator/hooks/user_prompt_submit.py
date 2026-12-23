@@ -26,6 +26,7 @@ from pathlib import Path
 # Found even when Python leaves the script's own folder off its path (PYTHONSAFEPATH, `python -P`).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oscompat  # noqa: E402
+from claude_dirs import config_dir, newest_transcript, project_dir_names  # noqa: E402
 
 HOOK_FILE = Path(__file__).resolve()
 ORCHESTRATOR_DIR = HOOK_FILE.parent.parent
@@ -298,13 +299,8 @@ def _resolve_transcript_path(hook_input: dict) -> Path | None:
     if tp and Path(tp).exists():
         return Path(tp)
     cwd = hook_input.get("cwd") or os.getcwd()
-    escaped = "-" + str(cwd).strip("/").replace("/", "-")
-    projdir = Path.home() / ".claude" / "projects" / escaped
-    if projdir.is_dir():
-        jsonls = sorted(projdir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if jsonls:
-            return jsonls[0]
-    return None
+    projects = config_dir() / "projects"
+    return next((t for n in project_dir_names(cwd) if (t := newest_transcript(projects / n, cwd))), None)
 
 
 _USAGE_TAIL_BYTES = 4_000_000  # last usage record lives at EOF; don't scan the whole growing transcript

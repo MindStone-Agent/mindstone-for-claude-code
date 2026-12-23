@@ -48,6 +48,14 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   The transcripts aren't changed, and the snapshot keeps every old chunk.
 
 ### Fixed
+- **The checkpoint, handoff and context meter find this project's own transcript.** Claude Code
+  names a project's folder by turning every character that isn't a letter or digit into "-". Three
+  hooks replaced only "/", so for a path with a dot, an underscore or a space (on any platform), and
+  for every path on Windows, they looked in a folder that doesn't exist. `/checkpoint` without a
+  session id then took the most recent transcript of any project. They also ignored
+  `CLAUDE_CONFIG_DIR`. `hooks/claude_dirs.py` now holds the one lookup SessionStart already had
+  right, and every hook and `context_report.py` use it. `my_app` and `my-app` share one folder in
+  Claude Code, so a transcript that says it started in the other one is passed over.
 - **The hooks start on Windows.** `fcntl` doesn't exist there, and importing it at the top of a file
   stopped the file before its first line ran: SessionStart (no context), the Stop and PreCompact
   hooks (no archive, no handoff) and the Fleet reporter, which is wired to 15 events and so showed
