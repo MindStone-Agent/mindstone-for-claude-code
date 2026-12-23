@@ -6,6 +6,7 @@ secret-shaped string lives in the repo (and push protection stays quiet).
 
 from __future__ import annotations
 
+import os
 import random
 import re
 import string
@@ -17,6 +18,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
 
 from scrubber import scrub  # noqa: E402
+
+# A shared CI machine is several times slower; what these limits catch is hundreds of times slower.
+TIME_SCALE = float(os.environ.get("MS4CC_TEST_TIME_SCALE", "1"))
 
 _rng = random.Random(117)
 _URLSAFE = string.ascii_letters + string.digits + "_-"
@@ -169,7 +173,7 @@ def test_large_adversarial_inputs_are_fast(blob: str) -> None:
 
     t = time.perf_counter()
     scrub(blob)
-    assert time.perf_counter() - t < 1.5
+    assert time.perf_counter() - t < 1.5 * TIME_SCALE
 
 
 def test_fixed_point_on_glued_tokens() -> None:
@@ -389,7 +393,7 @@ def test_review_quadratic_inputs(blob: str) -> None:
 
     t = time.perf_counter()
     scrub(blob)
-    assert time.perf_counter() - t < 1.5
+    assert time.perf_counter() - t < 1.5 * TIME_SCALE
 
 
 # --- Cairn's re-review of 778647f -------------------------------------------

@@ -10,6 +10,9 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
 ## [Unreleased]
 
 ### Added
+- **The whole suite and a real install run on macOS, Linux and Windows** for every push and pull
+  request (`.github/workflows/tests.yml`). Until now only the privacy scan ran.
+  Thanks to @poncema4 for this fix.
 - **Old transcript chunks can be re-stripped in place** (#177). #175's stripping only applies to
   newly indexed turns, so a store indexed before it keeps its notice-dominated chunks. The full
   re-index can't fix that: it reads the whole transcript into memory and deletes before it embeds.
