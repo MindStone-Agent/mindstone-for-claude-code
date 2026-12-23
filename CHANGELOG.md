@@ -56,6 +56,9 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   `CLAUDE_CONFIG_DIR`. `hooks/claude_dirs.py` now holds the one lookup SessionStart already had
   right, and every hook and `context_report.py` use it. `my_app` and `my-app` share one folder in
   Claude Code, so a transcript that says it started in the other one is passed over.
+  With no session id and no transcript for the project or a folder above it, `/checkpoint` now
+  fails and says what to pass. It used to warn, archive the newest transcript of any project and
+  print OK.
 - **The hooks start on Windows.** `fcntl` doesn't exist there, and importing it at the top of a file
   stopped the file before its first line ran: SessionStart (no context), the Stop and PreCompact
   hooks (no archive, no handoff) and the Fleet reporter, which is wired to 15 events and so showed

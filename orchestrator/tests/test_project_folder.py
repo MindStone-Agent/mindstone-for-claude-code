@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -125,3 +126,54 @@ def test_session_end_reads_claude_config_dir(tmp_path):
 def test_a_windows_path_becomes_claude_codes_folder():
     assert claude_dirs.project_dir_names(r"C:\Users\alice\my-app") == ["C--Users-alice-my-app"]
     assert claude_dirs.project_dir_names(r"C:\my.app") == ["C--my-app", "C--my.app"]
+
+
+# ---------------------------------------------------------------- no transcript for this project
+
+@pytest.fixture(params=["my.app", "my_app", "my app"])
+def elsewhere(request, tmp_path):
+    """A project with no session of its own, a copied engine, and one session of another project."""
+    engine = tmp_path / "engine" / "orchestrator"
+    for d in ("hooks", "lib"):
+        shutil.copytree(HOOKS.parent / d, engine / d, ignore=shutil.ignore_patterns("__pycache__"))
+    (engine / "LOG.md").write_text("# Log\n")
+    project = tmp_path / request.param
+    project.mkdir()
+    other = _session(tmp_path / "config", "-another-project", SID, tmp_path / "another", 3_000_000)
+    return engine, project, other
+
+
+def _run_session_end(engine: Path, project: Path, stdin: dict | None = None, checkpoint: bool = False):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CAIRN_", "CLAUDE_"))}
+    env |= {"CLAUDE_CONFIG_DIR": str(engine.parents[1] / "config"), "PYTHONUTF8": "1"}
+    if checkpoint:
+        env["CAIRN_CHECKPOINT_MODE"] = "1"
+    return subprocess.run([sys.executable, "-B", str(engine / "hooks" / "session_end.py")], cwd=project, env=env,
+                          input=json.dumps(stdin) if stdin else "", capture_output=True, encoding="utf-8")
+
+
+def test_a_checkpoint_never_takes_another_projects_session(elsewhere):
+    engine, project, other = elsewhere
+    before = other.read_bytes(), other.stat().st_mtime_ns
+    r = _run_session_end(engine, project, checkpoint=True)
+    assert r.returncode == 1 and r.stderr.splitlines() == [
+        f"[session_end] FAILED — No session transcript was found for {project}; run it with "
+        "--cwd <the session's project folder> or --session-id <id>."], r.stderr
+    assert not (engine / "transcripts").exists(), "it archived something"
+    assert not (engine / "vectors.db").exists(), "it embedded something"
+    assert (engine / "LOG.md").read_text() == "# Log\n"
+    assert (other.read_bytes(), other.stat().st_mtime_ns) == before
+
+
+def test_the_stop_hook_still_finds_its_session_by_id(elsewhere):
+    """Claude Code sends the id on stdin, and that session can be in a folder no path here leads to."""
+    engine, project, other = elsewhere
+    r = _run_session_end(engine, project, {"session_id": SID, "cwd": str(project)})
+    assert r.returncode == 0, r.stderr
+    assert (engine / "transcripts" / f"{SID}.jsonl").read_bytes() == other.read_bytes()
+
+
+def test_the_stop_hook_still_fails_on_an_id_that_is_nowhere(elsewhere):
+    engine, project, _ = elsewhere
+    r = _run_session_end(engine, project, {"session_id": "no-such-session", "cwd": str(project)})
+    assert r.returncode == 1 and "no session JSONL found" in r.stderr and not (engine / "transcripts").exists()

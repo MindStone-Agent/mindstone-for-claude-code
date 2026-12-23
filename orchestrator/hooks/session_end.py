@@ -78,6 +78,15 @@ def read_hook_input() -> dict:
     except Exception:
         return {}
 
+def requested_session_id(hook_input: dict, args: argparse.Namespace | None = None) -> str | None:
+    """The session that was asked for by id: --session-id, then the hook's stdin JSON."""
+    session_id = (args.session_id if args else None) or \
+        hook_input.get("session_id") or hook_input.get("sessionId")
+    sess = hook_input.get("session")
+    if not session_id and isinstance(sess, dict):
+        session_id = sess.get("id")
+    return session_id
+
 def resolve_session_path(hook_input: dict, args: argparse.Namespace | None = None) -> Path | None:
     """Figure out which JSONL file corresponds to this session.
 
@@ -89,12 +98,7 @@ def resolve_session_path(hook_input: dict, args: argparse.Namespace | None = Non
     directory used to look in the wrong ~/.claude/projects/<escaped> dir and
     silently find nothing (Hearth, #devops 2026-06-10).
     """
-    session_id = (args.session_id if args else None) or \
-        hook_input.get("session_id") or hook_input.get("sessionId")
-    if not session_id:
-        sess = hook_input.get("session")
-        if isinstance(sess, dict):
-            session_id = sess.get("id")
+    session_id = requested_session_id(hook_input, args)
 
     cwd_candidates = []
     if args and args.cwd:
@@ -161,26 +165,8 @@ def resolve_session_path(hook_input: dict, args: argparse.Namespace | None = Non
                 if newest := newest_transcript(project_dir, ancestor):
                     return newest
 
-    # ---- Pass 4: global most-recent. A GUESS, and it says so. --------------
-    # Only reached when no candidate dir and no ancestor dir holds a transcript.
-    # Deliberately NOT silent: this can return another project's session, which
-    # is the failure mode that makes "most recent anywhere" dangerous -- with
-    # several project dirs holding zero transcripts, "most recent anywhere"
-    # resolves to whatever unrelated project was touched last. The caller prints
-    # what it archived, and this warns, so the guess is visible on two channels.
-    if CLAUDE_PROJECTS_DIR.exists():
-        jsonls = sorted(
-            CLAUDE_PROJECTS_DIR.glob("*/*.jsonl"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if jsonls:
-            print(f"[session_end] WARNING — no transcript under any candidate or ancestor project "
-                  f"dir; falling back to the most recently modified transcript ANYWHERE: "
-                  f"{jsonls[0].parent.name}/{jsonls[0].name}. This may belong to a different "
-                  f"project. Pass --session-id/--cwd to resolve exactly.", file=sys.stderr)
-            return jsonls[0]
-
+    # No guess past this point. The newest transcript of ANY project used to be taken
+    # here with a warning, which archived and embedded another project's session (#184).
     return None
 
 # ---------------------------------------------------------------------------
@@ -651,6 +637,11 @@ def main():
     # Exiting non-zero from a Stop hook does not interrupt the session; it surfaces
     # the failure where it can be seen instead of leaving it in stderr nobody reads.
     session_jsonl = resolve_session_path(hook_input, args)
+    if not session_jsonl and not requested_session_id(hook_input, args):
+        cwd = args.cwd or hook_input.get("cwd") or os.getcwd()
+        print(f"[session_end] FAILED — No session transcript was found for {cwd}; run it with "
+              "--cwd <the session's project folder> or --session-id <id>.", file=sys.stderr)
+        sys.exit(1)
     if not session_jsonl:
         print("[session_end] FAILED — no session JSONL found (checked --cwd/stdin/process-cwd/"
               f"install-root candidates, and their ancestors, under {CLAUDE_PROJECTS_DIR}). "
