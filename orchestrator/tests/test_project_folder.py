@@ -197,3 +197,19 @@ def test_an_explicit_cwd_is_final(elsewhere, spelled):
     _run_session_end(engine, here, args=["--cwd", given])
     archived = list((engine / "transcripts").glob("*.jsonl"))
     assert [p.name for p in archived] == ["mine.jsonl"] and archived[0].read_bytes() == mine.read_bytes()
+
+
+def test_a_session_started_above_the_explicit_cwd_is_used(elsewhere):
+    """Launched in the parent, worked in the project. The newer transcripts of the current folder
+    and the install folder are not taken instead."""
+    engine, project, _ = elsewhere
+    root = engine.parents[1]
+    here = root / "here"
+    here.mkdir()
+    for name, folder in (("current", here), ("install", engine.parent)):
+        _session(root / "config", claude_dirs.project_dir_names(folder)[0], name, folder, 2_000_000)
+    parents = _session(root / "config", claude_dirs.project_dir_names(root)[0], "parents", root, 1_000_000)
+    r = _run_session_end(engine, here, args=["--cwd", str(project)])
+    assert r.returncode == 0, r.stderr
+    archived = list((engine / "transcripts").glob("*.jsonl"))
+    assert [p.name for p in archived] == ["parents.jsonl"] and archived[0].read_bytes() == parents.read_bytes()
