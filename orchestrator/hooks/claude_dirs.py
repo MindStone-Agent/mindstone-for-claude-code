@@ -114,12 +114,23 @@ def newest_transcript(folder: Path, project: Path | str) -> Path | None:
     return None
 
 
+def _parents_below_home(folder: Path | str) -> list[Path]:
+    """The folders above `folder`, nearest first, that are below the home folder."""
+    parents = list(Path(folder).parents)
+    for i, parent in enumerate(parents):
+        if _same_folder(parent, Path.home()):
+            return parents[:i]
+    return []
+
+
 def find_transcript(projects: Path, cwds: list[str]) -> Path | None:
     """The newest transcript of the first of `cwds` that has one, then of the folders above them.
 
-    Claude Code names the folder after the directory a session was LAUNCHED in, which is often above
-    the one being worked in. Never another project's: with nothing here, the answer is None."""
-    for folder in [*cwds, *(a for cwd in cwds for a in Path(cwd).parents)]:
+    Claude Code names the folder after the directory a session was LAUNCHED in, which can be above
+    the one being worked in. The search up stops before the home folder: a session started there can
+    be huge and about other work, and every project under it would take it as its own. A folder in
+    `cwds` is always looked in, the home folder included. With nothing found, the answer is None."""
+    for folder in [*cwds, *(a for cwd in cwds for a in _parents_below_home(cwd))]:
         for name in project_dir_names(folder):
             if newest := newest_transcript(projects / name, folder):
                 return newest

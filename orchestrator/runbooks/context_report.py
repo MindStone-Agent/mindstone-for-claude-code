@@ -375,7 +375,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--project-dir", help="Claude Code's transcript dir, ~/.claude/projects/<escaped cwd> (not the repo); default from the cwd")
     ap.add_argument("--memory-dir", help="the memory dir whose MEMORY.md to measure; default <project dir>/memory")
-    ap.add_argument("--transcript", help="a session .jsonl; default the newest of this project, or of a folder above it")
+    ap.add_argument("--transcript", help="a session .jsonl; default the newest of this project, or of a folder above it, below home")
     ap.add_argument("--rule", action="append", default=[], help="a load-bearing rule, verbatim; repeatable")
     a = ap.parse_args()
     # Claude Code names a project dir after the cwd with every non-alphanumeric character as "-".
@@ -388,7 +388,7 @@ def main() -> int:
         tr = (max(proj.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, default=None) if a.project_dir
               else find_transcript(config_dir() / "projects", [os.getcwd()]))
         if not tr:
-            where = proj if a.project_dir else f"{os.getcwd()} or a folder above it"
+            where = proj if a.project_dir else f"{os.getcwd()} or a folder above it, below home"
             print(f"no transcript for {where}; pass --transcript or --project-dir", file=sys.stderr)
             return 2
     print(f"transcript: {tr.name}\nmemory dir: {mem}\n")

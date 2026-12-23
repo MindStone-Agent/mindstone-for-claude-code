@@ -142,9 +142,9 @@ def resolve_session_path(hook_input: dict, args: argparse.Namespace | None = Non
 
     # ---- Pass 2: no session id (manual invocation, e.g. /checkpoint). ---
     # The newest transcript of the first candidate that has one, then of the folders above
-    # them: a session launched from $HOME while working in ~/Projects/<repo> is under
-    # `-Users-<user>/` (observed live 2026-08-26). The newest transcript of ANY project used
-    # to be the last resort, which archived and embedded another project's session (#184).
+    # them and below $HOME. A session launched from $HOME itself has to be named, with --cwd
+    # or --session-id. The newest transcript of ANY project used to be the last resort, which
+    # archived and embedded another project's session (#184).
     return find_transcript(CLAUDE_PROJECTS_DIR, cwd_candidates)
 
 # ---------------------------------------------------------------------------

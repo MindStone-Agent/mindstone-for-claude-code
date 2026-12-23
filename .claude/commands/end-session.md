@@ -47,7 +47,7 @@ When in doubt, lean toward running `/checkpoint`. Over-checkpointing is cheaper 
 orchestrator/.venv/bin/python orchestrator/hooks/session_end.py --cwd "$(pwd)" < /dev/null
 ```
 
-Run it from the project's folder. The script finds the session itself: the newest transcript of this project, or of a folder above it, and never another project's. Don't work out the transcript's folder by hand; Claude Code's naming has more rules than replacing `/` with `-`. If you know the session's id, pass `--session-id <UUID>` as well.
+Run it from the project's folder. The script finds the session itself: the newest transcript of this project, or of a folder above it and below your home folder, and never another project's. Don't work out the transcript's folder by hand; Claude Code's naming has more rules than replacing `/` with `-`. If you know the session's id, pass `--session-id <UUID>` as well.
 
 If it prints `[session_end] FAILED`, nothing was archived. The message says what to pass.
 

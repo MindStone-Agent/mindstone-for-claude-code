@@ -25,6 +25,17 @@ import user_prompt_submit  # noqa: E402
 SID = "11111111-2222-3333-4444-555555555555"
 
 
+def _set_home(monkeypatch, home: Path) -> None:
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(home))
+
+
+@pytest.fixture(autouse=True)
+def home(tmp_path, monkeypatch):
+    """Each test's folder is below the home folder, wherever this machine keeps temporary files."""
+    _set_home(monkeypatch, tmp_path.parent)
+
+
 @pytest.fixture
 def session(tmp_path, monkeypatch):
     """A project whose path has a dot, an underscore and a space, with one transcript, in a
@@ -288,3 +299,50 @@ def test_the_context_report_never_measures_another_projects_session(twins):
     assert r.returncode == 0 and "transcript: above.jsonl" in r.stdout, r.stderr
     r = _context_report(tmp_path, tmp_path / "my_app", "--project-dir", str(theirs.parent))
     assert r.returncode == 0 and "transcript: theirs.jsonl" in r.stdout, r.stderr
+
+
+# ---------------------------------------------------------------- the search up stops before the home folder
+
+@pytest.fixture
+def under_home(elsewhere, monkeypatch):
+    """The home folder has a session of its own; the project below it has none."""
+    engine, project, _ = elsewhere
+    root = engine.parents[1]
+    _set_home(monkeypatch, root)
+    _session(root / "config", claude_dirs.project_dir_names(root)[0], "homes", root, 3_000_000)
+    _session(root / "config", claude_dirs.project_dir_names(root.parent)[0], "above", root.parent, 3_000_000)
+    return engine, project, root
+
+
+@pytest.mark.parametrize("args", [[], ["--cwd", "."]], ids=["current folder", "explicit cwd"])
+def test_the_home_folders_session_is_not_taken_for_a_project(under_home, args):
+    engine, project, _ = under_home
+    r = _run_session_end(engine, project, checkpoint=True, args=args)
+    assert r.returncode == 1 and f"No session transcript was found for {project};" in r.stderr, r.stderr
+    assert not (engine / "transcripts").exists() and not (engine / "vectors.db").exists()
+
+
+@pytest.mark.parametrize("args", [[], ["--cwd", "."]], ids=["current folder", "explicit cwd"])
+def test_the_home_folder_itself_is_looked_in_when_named(under_home, args):
+    engine, _, root = under_home
+    r = _run_session_end(engine, root, args=args)
+    assert r.returncode == 0, r.stderr
+    assert [p.name for p in (engine / "transcripts").glob("*.jsonl")] == ["homes.jsonl"]
+
+
+@pytest.mark.parametrize("args", [[], ["--cwd", "."]], ids=["current folder", "explicit cwd"])
+def test_a_parent_below_the_home_folder_is_still_used(under_home, args):
+    engine, project, root = under_home
+    sub = project / "src" / "deep"
+    sub.mkdir(parents=True)
+    _session(root / "config", claude_dirs.project_dir_names(project)[0], "mine", project, 1_000_000)
+    r = _run_session_end(engine, sub, args=args)
+    assert r.returncode == 0, r.stderr
+    assert [p.name for p in (engine / "transcripts").glob("*.jsonl")] == ["mine.jsonl"]
+
+
+def test_nothing_above_a_folder_outside_home_is_searched(tmp_path, monkeypatch):
+    _set_home(monkeypatch, tmp_path / "home")
+    (tmp_path / "home").mkdir()
+    _session(tmp_path / "config", claude_dirs.project_dir_names(tmp_path)[0], "above", tmp_path, 1_000_000)
+    assert claude_dirs.find_transcript(tmp_path / "config" / "projects", [str(tmp_path / "srv" / "app")]) is None
