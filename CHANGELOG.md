@@ -60,6 +60,26 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
     leaves the hash unrecorded on any failure, and a transcript pass that ends in a run of failed
     chunks holds them back for the next run. One isolated failure among successes is dropped and
     counted as `failed=N`, so a single bad chunk cannot wedge a transcript.
+- **The checkpoint, handoff and context meter find this project's own transcript.** Claude Code
+  names a project's folder by turning every character that isn't a letter or digit into "-". Three
+  hooks replaced only "/", so for a path with a dot, an underscore or a space (on any platform), and
+  for every path on Windows, they looked in a folder that doesn't exist. `/checkpoint` without a
+  session id then took the most recent transcript of any project. They also ignored
+  `CLAUDE_CONFIG_DIR`. `hooks/claude_dirs.py` now holds the one lookup SessionStart already had
+  right, and every hook and `context_report.py` use it. `my_app` and `my-app` share one folder in
+  Claude Code, and so do `my_app` and `My.App` where the volume ignores letter case, so a
+  transcript that says it started in the other one is passed over. `context_report.py` no longer
+  falls back to the newest transcript of any project, and `/end-session` lets the script find the
+  session.
+  **Existing installs:** if your project's path has a dot, an underscore or a space, or you're on
+  Windows, earlier checkpoints may have archived other projects' sessions. Check
+  `orchestrator/transcripts/` and remove any that aren't yours, and their chunks in `vectors.db`.
+  To find one: the `cwd` in its first record that has one is neither this project's folder nor a
+  folder above it and below your home folder.
+  With no session id and no transcript for the project or a folder above it (the home folder and
+  what's above that aren't searched, unless you name the home folder), `/checkpoint` now
+  fails and says what to pass. It used to warn, archive the newest transcript of any project and
+  print OK. An explicit `--cwd` is final: the current folder and the install folder aren't tried.
 - **The hooks start on Windows.** `fcntl` doesn't exist there, and importing it at the top of a file
   stopped the file before its first line ran: SessionStart (no context), the Stop and PreCompact
   hooks (no archive, no handoff) and the Fleet reporter, which is wired to 15 events and so showed
