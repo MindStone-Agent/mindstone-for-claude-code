@@ -35,6 +35,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from claude_dirs import config_dir, find_transcript, project_dir_names
 from transcript_mirror import mirror
 
 # Compute paths relative to this script's location.
@@ -46,7 +47,7 @@ DB_PATH = ORCHESTRATOR_DIR / "vectors.db"
 
 # Where Claude Code stores session JSONLs.
 # Format: ~/.claude/projects/-<escaped-cwd>/<session-uuid>.jsonl
-CLAUDE_PROJECTS_DIR = Path.home() / ".claude" / "projects"
+CLAUDE_PROJECTS_DIR = config_dir() / "projects"
 
 # When invoked by the intra-session watchdog (from user_prompt_submit.py), we
 # archive only and must NOT auto-increment memory hit counters — the per-turn
@@ -77,31 +78,38 @@ def read_hook_input() -> dict:
     except Exception:
         return {}
 
+def requested_session_id(hook_input: dict, args: argparse.Namespace | None = None) -> str | None:
+    """The session that was asked for by id: --session-id, then the hook's stdin JSON."""
+    session_id = (args.session_id if args else None) or \
+        hook_input.get("session_id") or hook_input.get("sessionId")
+    sess = hook_input.get("session")
+    if not session_id and isinstance(sess, dict):
+        session_id = sess.get("id")
+    return session_id
+
 def resolve_session_path(hook_input: dict, args: argparse.Namespace | None = None) -> Path | None:
     """Figure out which JSONL file corresponds to this session.
 
     Resolution order for the session id: --session-id flag → hook stdin JSON.
-    Resolution order for the project dir: --cwd flag → hook stdin JSON →
-    process cwd → the install root derived from THIS SCRIPT's location
-    (orchestrator/..). The last one kills the wrong-cwd failure class: a
-    /checkpoint step 7 (or any manual invocation) run from some other
-    directory used to look in the wrong ~/.claude/projects/<escaped> dir and
-    silently find nothing (Hearth, #devops 2026-06-10).
+    Resolution order for the project dir: --cwd flag, which is final (it says
+    which project is meant); without it, hook stdin JSON → process cwd → the
+    install root derived from THIS SCRIPT's location (orchestrator/..). The
+    last one kills the wrong-cwd failure class: a /checkpoint step 7 (or any
+    manual invocation) run from some other directory used to look in the wrong
+    ~/.claude/projects/<escaped> dir and silently find nothing (Hearth,
+    #devops 2026-06-10).
     """
-    session_id = (args.session_id if args else None) or \
-        hook_input.get("session_id") or hook_input.get("sessionId")
-    if not session_id:
-        sess = hook_input.get("session")
-        if isinstance(sess, dict):
-            session_id = sess.get("id")
+    session_id = requested_session_id(hook_input, args)
 
     cwd_candidates = []
     if args and args.cwd:
-        cwd_candidates.append(args.cwd)
-    if hook_input.get("cwd"):
-        cwd_candidates.append(hook_input["cwd"])
-    cwd_candidates.append(os.getcwd())
-    cwd_candidates.append(str(ORCHESTRATOR_DIR.parent))  # script-relative install root
+        # As given and with links resolved: two spellings of the one project it names.
+        cwd_candidates += dict.fromkeys((os.path.abspath(args.cwd), os.path.realpath(args.cwd)))
+    else:
+        if hook_input.get("cwd"):
+            cwd_candidates.append(hook_input["cwd"])
+        cwd_candidates.append(os.getcwd())
+        cwd_candidates.append(str(ORCHESTRATOR_DIR.parent))  # script-relative install root
 
     # ---- Pass 1: a KNOWN session id is authoritative. -------------------
     # Try the derivable project dirs first, then every project dir. A session
@@ -111,9 +119,10 @@ def resolve_session_path(hook_input: dict, args: argparse.Namespace | None = Non
     # a DIFFERENT session's transcript and archives it while reporting success.
     if session_id:
         for cwd in cwd_candidates:
-            candidate = CLAUDE_PROJECTS_DIR / cwd.replace("/", "-") / f"{session_id}.jsonl"
-            if candidate.exists():
-                return candidate
+            for name in project_dir_names(cwd):
+                candidate = CLAUDE_PROJECTS_DIR / name / f"{session_id}.jsonl"
+                if candidate.exists():
+                    return candidate
 
         # Global scan by exact uuid across ~/.claude/projects/*/ .
         if CLAUDE_PROJECTS_DIR.exists():
@@ -132,57 +141,11 @@ def resolve_session_path(hook_input: dict, args: argparse.Namespace | None = Non
         return None
 
     # ---- Pass 2: no session id (manual invocation, e.g. /checkpoint). ---
-    # Most recent .jsonl in the first candidate project dir that has one.
-    for cwd in cwd_candidates:
-        project_dir = CLAUDE_PROJECTS_DIR / cwd.replace("/", "-")
-        if project_dir.exists():
-            jsonls = sorted(project_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-            if jsonls:
-                return jsonls[0]
-
-    # ---- Pass 3: ANCESTOR project dirs, before any global guess. -----------
-    # Claude Code keys the project dir on the directory the session was LAUNCHED
-    # from, not the project being worked in. Launching from $HOME and working in
-    # ~/Projects/<repo> puts every transcript under `-Users-<user>/` while
-    # `-Users-<user>-Projects-<repo>/` exists holding nothing.
-    #
-    # So the launch dir is usually an ANCESTOR of the working dir, which makes
-    # this a derivation rather than a guess: walk each candidate's parents and
-    # look there. Observed live 2026-08-26 -- /checkpoint step 7 (invoked with
-    # `< /dev/null`, hence no session id) failed outright while a 611 MB
-    # transcript sat under the parent dir.
-    seen: set[Path] = set()
-    for cwd in cwd_candidates:
-        for ancestor in Path(cwd).parents:
-            project_dir = CLAUDE_PROJECTS_DIR / str(ancestor).replace("/", "-")
-            if project_dir in seen or not project_dir.exists():
-                continue
-            seen.add(project_dir)
-            jsonls = sorted(project_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-            if jsonls:
-                return jsonls[0]
-
-    # ---- Pass 4: global most-recent. A GUESS, and it says so. --------------
-    # Only reached when no candidate dir and no ancestor dir holds a transcript.
-    # Deliberately NOT silent: this can return another project's session, which
-    # is the failure mode that makes "most recent anywhere" dangerous -- with
-    # several project dirs holding zero transcripts, "most recent anywhere"
-    # resolves to whatever unrelated project was touched last. The caller prints
-    # what it archived, and this warns, so the guess is visible on two channels.
-    if CLAUDE_PROJECTS_DIR.exists():
-        jsonls = sorted(
-            CLAUDE_PROJECTS_DIR.glob("*/*.jsonl"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if jsonls:
-            print(f"[session_end] WARNING — no transcript under any candidate or ancestor project "
-                  f"dir; falling back to the most recently modified transcript ANYWHERE: "
-                  f"{jsonls[0].parent.name}/{jsonls[0].name}. This may belong to a different "
-                  f"project. Pass --session-id/--cwd to resolve exactly.", file=sys.stderr)
-            return jsonls[0]
-
-    return None
+    # The newest transcript of the first candidate that has one, then of the folders above
+    # them and below $HOME. A session launched from $HOME itself has to be named, with --cwd
+    # or --session-id. The newest transcript of ANY project used to be the last resort, which
+    # archived and embedded another project's session (#184).
+    return find_transcript(CLAUDE_PROJECTS_DIR, cwd_candidates)
 
 # ---------------------------------------------------------------------------
 # Archive
@@ -628,7 +591,7 @@ def main():
     parser.add_argument("--session-id", default=None,
                         help="Explicit session UUID (overrides hook stdin JSON)")
     parser.add_argument("--cwd", default=None,
-                        help="Explicit project cwd for ~/.claude/projects resolution (overrides stdin/process cwd)")
+                        help="The session's project folder. Final: no other folder is tried when it has no transcript")
     args = parser.parse_args()
 
     started = time.monotonic()
@@ -652,6 +615,11 @@ def main():
     # Exiting non-zero from a Stop hook does not interrupt the session; it surfaces
     # the failure where it can be seen instead of leaving it in stderr nobody reads.
     session_jsonl = resolve_session_path(hook_input, args)
+    if not session_jsonl and not requested_session_id(hook_input, args):
+        cwd = os.path.abspath(args.cwd) if args.cwd else hook_input.get("cwd") or os.getcwd()
+        print(f"[session_end] FAILED — No session transcript was found for {cwd}; run it with "
+              "--cwd <the session's project folder> or --session-id <id>.", file=sys.stderr)
+        sys.exit(1)
     if not session_jsonl:
         print("[session_end] FAILED — no session JSONL found (checked --cwd/stdin/process-cwd/"
               f"install-root candidates, and their ancestors, under {CLAUDE_PROJECTS_DIR}). "

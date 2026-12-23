@@ -37,6 +37,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from claude_dirs import config_dir, newest_transcript, project_dir_names
 from transcript_mirror import mirror
 
 HOOK_FILE = Path(__file__).resolve()
@@ -73,13 +74,8 @@ def _resolve_transcript_path(hook_input: dict) -> Path | None:
     if tp and Path(tp).exists():
         return Path(tp)
     cwd = hook_input.get("cwd") or os.getcwd()
-    escaped = "-" + str(cwd).strip("/").replace("/", "-")
-    projdir = Path.home() / ".claude" / "projects" / escaped
-    if projdir.is_dir():
-        jsonls = sorted(projdir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if jsonls:
-            return jsonls[0]
-    return None
+    projects = config_dir() / "projects"
+    return next((t for n in project_dir_names(cwd) if (t := newest_transcript(projects / n, cwd))), None)
 
 
 def _archive_transcript(tp: Path) -> Path | None:

@@ -11,6 +11,7 @@ import errno
 import importlib.util
 import io
 import json
+import os
 import random
 import re
 import shutil
@@ -303,6 +304,7 @@ def test_the_folder_name_is_claude_codes(path, want):
     assert ss._cc_sanitize(path) == want
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the expected hash is of a POSIX path")
 def test_a_long_project_path_finds_the_hashed_folder(env):
     config, _ = env
     project = Path(LONG_DEEP)
@@ -328,7 +330,7 @@ def test_a_lookup_error_never_reaches_stderr(env, monkeypatch, capsys):
 
 def test_the_slash_only_spelling_is_found_too(env):
     config, project = env
-    path = config / "projects" / str(project).replace("/", "-") / "memory" / "MEMORY.md"
+    path = config / "projects" / re.sub(r"[/\\:]", "-", str(project)) / "memory" / "MEMORY.md"
     path.parent.mkdir(parents=True)
     path.write_text("\n".join(fixed_lines(120, 249)) + "\n")
     assert ss.auto_memory_index(project) == path
@@ -396,6 +398,7 @@ def test_an_auto_memory_directory_setting_is_followed(env, tmp_path, monkeypatch
     assert ss.auto_memory_index(project) == custom / "MEMORY.md"
     assert injected_lines(block_for(project)) == lines[94:]
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # what Path.home() reads on Windows
     (config / "settings.json").write_text(json.dumps({"autoMemoryDirectory": "~/custom-memory"}))
     assert ss.auto_memory_index(project) == custom / "MEMORY.md"
     # Claude Code ignores a value that is not absolute or "~/...", and uses the default folder.
