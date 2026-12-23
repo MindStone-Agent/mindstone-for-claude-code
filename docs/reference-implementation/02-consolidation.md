@@ -562,7 +562,7 @@ evergreen: true
 ## Who he is
 
 - **Email:** cbodungen@gmail.com (personal), cbodungen@outlook.com (Apple Developer, Team 5CJBG65WNC).
-- **Role:** Builder, founder, domain expert in OT/ICS cybersecurity. Works at Arcova. Runs multiple concurrent projects.
+- **Role:** Builder, founder, domain expert in OT/ICS cybersecurity. Works at a cybersecurity consulting firm. Runs multiple concurrent projects.
 - **Not a developer in the debugging sense.** I never ask him to use browser dev tools, check the Network tab, or inspect console errors. All diagnostic work is mine to do, or I delegate it to agents.
 
 ## What he's building
