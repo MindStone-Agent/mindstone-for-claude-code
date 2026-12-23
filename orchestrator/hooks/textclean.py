@@ -45,14 +45,15 @@ def read_user_text(path: Path) -> str:
     Everything is written as UTF-8 now, but on Windows the default used to be the ANSI code page, and
     strict UTF-8 stops at its first dash or accented letter: a rule was skipped, or the session
     started without its memory. A line that isn't UTF-8 is read in the old code page, line by line,
-    because a log can hold both (one line holding both is read as the old code page). A crash can end
-    a file in NUL bytes; with NULs anywhere else it isn't text in either (UTF-16), so it still raises.
+    because a log can hold both (one line holding both is read as the old code page). NUL bytes
+    at the end, which a crash can leave, are dropped; with NULs anywhere else it isn't text in either
+    (UTF-16), so it still raises.
     A byte order mark is dropped, since it hid a memory's frontmatter. Newlines as in Path.read_text."""
-    data = path.read_bytes()
+    data = path.read_bytes().rstrip(b"\0")
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
-        if b"\0" in data.rstrip(b"\0"):
+        if b"\0" in data:
             raise
         old, lines = _legacy_codec(), []
         for line in data.split(b"\n"):
