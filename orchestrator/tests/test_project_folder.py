@@ -143,12 +143,12 @@ def elsewhere(request, tmp_path):
     return engine, project, other
 
 
-def _run_session_end(engine: Path, project: Path, stdin: dict | None = None, checkpoint: bool = False):
+def _run_session_end(engine: Path, project: Path, stdin: dict | None = None, checkpoint: bool = False, args=()):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CAIRN_", "CLAUDE_"))}
     env |= {"CLAUDE_CONFIG_DIR": str(engine.parents[1] / "config"), "PYTHONUTF8": "1"}
     if checkpoint:
         env["CAIRN_CHECKPOINT_MODE"] = "1"
-    return subprocess.run([sys.executable, "-B", str(engine / "hooks" / "session_end.py")], cwd=project, env=env,
+    return subprocess.run([sys.executable, "-B", str(engine / "hooks" / "session_end.py"), *args], cwd=project, env=env,
                           input=json.dumps(stdin) if stdin else "", capture_output=True, encoding="utf-8")
 
 
@@ -177,3 +177,23 @@ def test_the_stop_hook_still_fails_on_an_id_that_is_nowhere(elsewhere):
     engine, project, _ = elsewhere
     r = _run_session_end(engine, project, {"session_id": "no-such-session", "cwd": str(project)})
     assert r.returncode == 1 and "no session JSONL found" in r.stderr and not (engine / "transcripts").exists()
+
+
+@pytest.mark.parametrize("spelled", ["absolute", "relative"])
+def test_an_explicit_cwd_is_final(elsewhere, spelled):
+    """Both folders step 7 would otherwise try have a transcript. The one it was given has none."""
+    engine, project, _ = elsewhere
+    here = engine.parents[1] / "here"
+    here.mkdir()
+    config = engine.parents[1] / "config"
+    for name, folder in (("current", here), ("install", engine.parent)):
+        _session(config, claude_dirs.project_dir_names(folder)[0], name, folder, 2_000_000)
+    given = str(project) if spelled == "absolute" else os.path.join("..", project.name)
+    r = _run_session_end(engine, here, checkpoint=True, args=["--cwd", given])
+    assert r.returncode == 1 and f"No session transcript was found for {project};" in r.stderr, r.stderr
+    assert not (engine / "transcripts").exists() and not (engine / "vectors.db").exists()
+
+    mine = _session(config, claude_dirs.project_dir_names(project)[0], "mine", project, 1_000_000)
+    _run_session_end(engine, here, args=["--cwd", given])
+    archived = list((engine / "transcripts").glob("*.jsonl"))
+    assert [p.name for p in archived] == ["mine.jsonl"] and archived[0].read_bytes() == mine.read_bytes()

@@ -91,9 +91,9 @@ def resolve_session_path(hook_input: dict, args: argparse.Namespace | None = Non
     """Figure out which JSONL file corresponds to this session.
 
     Resolution order for the session id: --session-id flag → hook stdin JSON.
-    Resolution order for the project dir: --cwd flag → hook stdin JSON →
-    process cwd → the install root derived from THIS SCRIPT's location
-    (orchestrator/..). The last one kills the wrong-cwd failure class: a
+    Resolution order for the project dir: --cwd flag, which is final (it says
+    which project is meant); without it, hook stdin JSON → process cwd → the
+    install root derived from THIS SCRIPT's location (orchestrator/..). The last one kills the wrong-cwd failure class: a
     /checkpoint step 7 (or any manual invocation) run from some other
     directory used to look in the wrong ~/.claude/projects/<escaped> dir and
     silently find nothing (Hearth, #devops 2026-06-10).
@@ -102,11 +102,12 @@ def resolve_session_path(hook_input: dict, args: argparse.Namespace | None = Non
 
     cwd_candidates = []
     if args and args.cwd:
-        cwd_candidates.append(args.cwd)
-    if hook_input.get("cwd"):
-        cwd_candidates.append(hook_input["cwd"])
-    cwd_candidates.append(os.getcwd())
-    cwd_candidates.append(str(ORCHESTRATOR_DIR.parent))  # script-relative install root
+        cwd_candidates.append(os.path.abspath(args.cwd))
+    else:
+        if hook_input.get("cwd"):
+            cwd_candidates.append(hook_input["cwd"])
+        cwd_candidates.append(os.getcwd())
+        cwd_candidates.append(str(ORCHESTRATOR_DIR.parent))  # script-relative install root
 
     # ---- Pass 1: a KNOWN session id is authoritative. -------------------
     # Try the derivable project dirs first, then every project dir. A session
@@ -613,7 +614,7 @@ def main():
     parser.add_argument("--session-id", default=None,
                         help="Explicit session UUID (overrides hook stdin JSON)")
     parser.add_argument("--cwd", default=None,
-                        help="Explicit project cwd for ~/.claude/projects resolution (overrides stdin/process cwd)")
+                        help="The session's project folder. Final: no other folder is tried when it has no transcript")
     args = parser.parse_args()
 
     started = time.monotonic()
@@ -638,7 +639,7 @@ def main():
     # the failure where it can be seen instead of leaving it in stderr nobody reads.
     session_jsonl = resolve_session_path(hook_input, args)
     if not session_jsonl and not requested_session_id(hook_input, args):
-        cwd = args.cwd or hook_input.get("cwd") or os.getcwd()
+        cwd = os.path.abspath(args.cwd) if args.cwd else hook_input.get("cwd") or os.getcwd()
         print(f"[session_end] FAILED — No session transcript was found for {cwd}; run it with "
               "--cwd <the session's project folder> or --session-id <id>.", file=sys.stderr)
         sys.exit(1)

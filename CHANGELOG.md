@@ -58,7 +58,7 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   Claude Code, so a transcript that says it started in the other one is passed over.
   With no session id and no transcript for the project or a folder above it, `/checkpoint` now
   fails and says what to pass. It used to warn, archive the newest transcript of any project and
-  print OK.
+  print OK. An explicit `--cwd` is final: the current folder and the install folder aren't tried.
 - **The hooks start on Windows.** `fcntl` doesn't exist there, and importing it at the top of a file
   stopped the file before its first line ran: SessionStart (no context), the Stop and PreCompact
   hooks (no archive, no handoff) and the Fleet reporter, which is wired to 15 events and so showed
