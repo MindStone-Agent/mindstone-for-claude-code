@@ -31,10 +31,10 @@ class _WrongSizeEmbedder:
         self.stats = {"truncated": 0, "failed": 0}
 
     def embed(self, text):
-        return [0.0] * 3
+        return [1.0, 0.0, 0.0]
 
     def embed_batch(self, texts):
-        return [[0.0] * 3 for _ in texts]
+        return [[1.0, 0.0, 0.0] for _ in texts]
 
 
 def test_transcript_pass_releases_the_lock_after_a_failed_upsert(tmp_path, monkeypatch):

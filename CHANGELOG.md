@@ -56,6 +56,18 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   reported the same way instead of ending in a traceback with no LOG entry.
   LOG.md is written and read as UTF-8, and SessionStart still loads a log that holds entries
   written on Windows before that.
+- **A failed embed never becomes a match** (#113, part of #111). When the embedder cannot embed
+  (an Ollama outage, a rejected input) it returns a zero vector instead of raising, so no hook
+  throws. A zero vector sits at similarity exactly 0.500 from every query, which passes the
+  auto-recall floor:
+  - **As a query:** an outage injected arbitrary chunks as recall. `VectorStore.search` now returns
+    nothing for an all-zero query.
+  - **Stored:** it matched every later query forever, and the transcript resume point or memory
+    hash moved past it, so it was never retried. `VectorStore.upsert` now never stores an all-zero
+    vector (the chunk stays unindexed), `Indexer.index_memory_file` embeds before it deletes and
+    leaves the hash unrecorded on any failure, and a transcript pass that ends in a run of failed
+    chunks holds them back for the next run. One isolated failure among successes is dropped and
+    counted as `failed=N`, so a single bad chunk cannot wedge a transcript.
 - **The checkpoint, handoff and context meter find this project's own transcript.** Claude Code
   names a project's folder by turning every character that isn't a letter or digit into "-". Three
   hooks replaced only "/", so for a path with a dot, an underscore or a space (on any platform), and
