@@ -59,6 +59,9 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   - **Fleet:** the sender forks, so where there is no fork Fleet is off, whatever `synapse.toml` says.
   - **Synapse cursors:** `select()` fails on a pipe on Windows, so the prompt hook never got its
     session id and every session shared one cursor: a mention shown to one was lost to the others.
+    On Windows, a session that was open during this update and had run `/synapse-activate` or
+    `/synapse-watch` may be shown some mentions a second time, once. Restart open sessions after
+    updating.
   - **Staying fixed:** `test_windows_hooks.py` reads every engine file for POSIX-only imports, so
     one added on a Mac fails there. Tests that need uids, mode bits or `fork` skip on Windows.
 - **The lines Claude Code cuts off its auto-memory index reach the session, up to 40 pages of
