@@ -23,6 +23,10 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+# Found even when Python leaves the script's own folder off its path (PYTHONSAFEPATH, `python -P`).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import oscompat  # noqa: E402
+
 HOOK_FILE = Path(__file__).resolve()
 ORCHESTRATOR_DIR = HOOK_FILE.parent.parent
 DB_PATH = ORCHESTRATOR_DIR / "vectors.db"
@@ -209,7 +213,7 @@ def _fork_session_end(hook_input: dict) -> None:
     """Spawn session_end.py as a detached background process in watchdog mode.
 
     Returns immediately; we do not wait for completion. The subprocess inherits
-    no controlling terminal (start_new_session) so it survives `/exit`.
+    no controlling terminal (oscompat.detached) so it survives `/exit`.
     """
     if not SESSION_END_HOOK.exists():
         return
@@ -229,7 +233,7 @@ def _fork_session_end(hook_input: dict) -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=env,
-            start_new_session=True,
+            **oscompat.detached(),
         )
     except Exception as e:
         print(f"[user_prompt_submit] watchdog fork failed ({e})", file=sys.stderr)

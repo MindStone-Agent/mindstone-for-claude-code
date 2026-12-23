@@ -21,6 +21,10 @@ from pathlib import Path
 
 import pytest
 
+if os.name == "nt":
+    pytest.skip("Fleet is off on Windows (no fork to send from); test_windows_hooks.py covers that",
+                allow_module_level=True)
+
 ORCH = Path(__file__).resolve().parents[1]
 REPORT = ORCH / "fleet" / "report.py"
 STATUSLINE = ORCH / "fleet" / "statusline.py"

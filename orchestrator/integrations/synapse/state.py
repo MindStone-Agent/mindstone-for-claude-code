@@ -191,6 +191,39 @@ def prune_session_cursors(cfg: SynapseConfig) -> None:
 STDIN_WAIT_S = 0.5
 
 
+def _stdin_reader(fd: int):
+    """A function (seconds) -> the next bytes on fd, or b"" at EOF or when none arrive in time.
+
+    Windows' select() takes sockets only and fails on a pipe, which sent every session there to
+    the shared cursor. So on Windows the pipe is polled for waiting bytes and read only when it
+    has some: a read that blocked could not be given up when the wait ends."""
+    if os.name != "nt":
+        def read(wait: float) -> bytes:
+            ready, _, _ = select.select([fd], [], [], wait)
+            return os.read(fd, 65536) if ready else b""
+        return read
+
+    import _winapi
+    import msvcrt
+    handle = msvcrt.get_osfhandle(fd)
+
+    def read(wait: float) -> bytes:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                waiting = _winapi.PeekNamedPipe(handle, 0)[0]
+            except BrokenPipeError:  # the writer closed the pipe and nothing is left in it
+                return b""
+            except OSError:  # not a pipe: a file or NUL, where a read never waits
+                return os.read(fd, 65536)
+            if waiting:
+                return os.read(fd, 65536)
+            if time.monotonic() >= deadline:
+                return b""
+            time.sleep(0.005)
+    return read
+
+
 def read_session_id_from_stdin(wait_s: float = STDIN_WAIT_S) -> str | None:
     """Return the Claude Code session id from a hook's stdin JSON, or None.
 
@@ -204,7 +237,7 @@ def read_session_id_from_stdin(wait_s: float = STDIN_WAIT_S) -> str | None:
     try:
         if sys.stdin is None or sys.stdin.isatty():
             return None
-        fd = sys.stdin.fileno()
+        read = _stdin_reader(sys.stdin.fileno())
         deadline = time.monotonic() + wait_s
         chunks: list[bytes] = []
         data = None
@@ -212,11 +245,8 @@ def read_session_id_from_stdin(wait_s: float = STDIN_WAIT_S) -> str | None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            ready, _, _ = select.select([fd], [], [], remaining)
-            if not ready:
-                break
-            chunk = os.read(fd, 65536)
-            if not chunk:  # EOF: the writer closed the pipe
+            chunk = read(remaining)
+            if not chunk:  # nothing arrived in time, or EOF: the writer closed the pipe
                 break
             chunks.append(chunk)
             try:

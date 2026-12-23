@@ -131,6 +131,7 @@ def test_a_clear_never_reuses_the_startup_text(store):
     assert "RIGHT NOW: marker" not in "\n".join(pages(source="clear"))
 
 
+@pytest.mark.skipif(os.name == "nt", reason="no uids on Windows")
 def test_a_share_folder_owned_by_another_uid_is_not_used(tmp_path, monkeypatch):
     share = tmp_path / "share"
     share.mkdir(mode=0o700)

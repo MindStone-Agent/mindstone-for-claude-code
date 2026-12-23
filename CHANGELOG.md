@@ -48,6 +48,22 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   The transcripts aren't changed, and the snapshot keeps every old chunk.
 
 ### Fixed
+- **The hooks start on Windows.** `fcntl` doesn't exist there, and importing it at the top of a file
+  stopped the file before its first line ran: SessionStart (no context), the Stop and PreCompact
+  hooks (no archive, no handoff) and the Fleet reporter, which is wired to 15 events and so showed
+  an error around every tool call, even with Fleet off.
+  - **Locks:** `hooks/oscompat.py` takes the same exclusive locks with `flock` on macOS and Linux
+    and `msvcrt` on Windows. It also starts detached children without a console window there.
+  - **The page share:** its folder check needs a uid and mode bits, which Windows lacks. There it
+    refuses a link or junction and otherwise relies on the ACL of the user's own `LOCALAPPDATA`, where the folder lives.
+  - **Fleet:** the sender forks, so where there is no fork Fleet is off, whatever `synapse.toml` says.
+  - **Synapse cursors:** `select()` fails on a pipe on Windows, so the prompt hook never got its
+    session id and every session shared one cursor: a mention shown to one was lost to the others.
+    On Windows, a session that was open during this update and had run `/synapse-activate` or
+    `/synapse-watch` may be shown some mentions a second time, once. Restart open sessions after
+    updating.
+  - **Staying fixed:** `test_windows_hooks.py` reads every engine file for POSIX-only imports, so
+    one added on a Mac fails there. Tests that need uids, mode bits or `fork` skip on Windows.
 - **The lines Claude Code cuts off its auto-memory index reach the session, up to 40 pages of
   them** (#181 and its follow-up). Claude Code loads only the first 200 lines or 25KB of its
   auto-memory index (`~/.claude/projects/<project>/memory/MEMORY.md`) and cuts off the rest: 7

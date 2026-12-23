@@ -108,7 +108,7 @@ def main() -> int:
               and fetch(cfg, newer, advance=True, session_id="sessB") == newer[2:])
         check("the shared cursor was never written", not cfg.cursor_path.exists())
         check("each session has its own 0600 file",
-              all(stat.S_IMODE((Path(tmp) / f"me.cursor.{s}.json").stat().st_mode) == 0o600 for s in ("sessA", "sessB")))
+              all(os.name == "nt" and (Path(tmp) / f"me.cursor.{s}.json").exists() or stat.S_IMODE((Path(tmp) / f"me.cursor.{s}.json").stat().st_mode) == 0o600 for s in ("sessA", "sessB")))
 
         print("read-only unless --advance-cursor")
         before = sorted(os.listdir(tmp))
