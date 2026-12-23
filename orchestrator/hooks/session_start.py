@@ -655,7 +655,7 @@ def assemble_context(active_projects: set) -> str:
     if LOG_FILE.exists():
         try:
             log_text = read_user_text(LOG_FILE)
-        except UnicodeDecodeError:  # not text (a crash can leave NULs): show what can be read
+        except UnicodeDecodeError:  # not text: show what can be read
             log_text = LOG_FILE.read_text(encoding="utf-8", errors="replace")
         lines = log_text.split("\n")
         tail = "\n".join(lines[-LOG_TAIL_LINES:])
