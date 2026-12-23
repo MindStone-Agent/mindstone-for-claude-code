@@ -68,7 +68,8 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   **Existing installs:** if your project's path has a dot, an underscore or a space, or you're on
   Windows, earlier checkpoints may have archived other projects' sessions. Check
   `orchestrator/transcripts/` and remove any that aren't yours, and their chunks in `vectors.db`.
-  To find one: the `cwd` in its first record that has one isn't this project's folder.
+  To find one: the `cwd` in its first record that has one is neither this project's folder nor a
+  folder above it and below your home folder.
   With no session id and no transcript for the project or a folder above it (the home folder and
   what's above that aren't searched, unless you name the home folder), `/checkpoint` now
   fails and says what to pass. It used to warn, archive the newest transcript of any project and
@@ -84,6 +85,9 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   - **Fleet:** the sender forks, so where there is no fork Fleet is off, whatever `synapse.toml` says.
   - **Synapse cursors:** `select()` fails on a pipe on Windows, so the prompt hook never got its
     session id and every session shared one cursor: a mention shown to one was lost to the others.
+    On Windows, a session that was open during this update and had run `/synapse-activate` or
+    `/synapse-watch` may be shown some mentions a second time, once. Restart open sessions after
+    updating.
   - **Staying fixed:** `test_windows_hooks.py` reads every engine file for POSIX-only imports, so
     one added on a Mac fails there. Tests that need uids, mode bits or `fork` skip on Windows.
 - **The lines Claude Code cuts off its auto-memory index reach the session, up to 40 pages of
