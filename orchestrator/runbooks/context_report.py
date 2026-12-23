@@ -384,7 +384,8 @@ def main() -> int:
     if a.transcript:
         tr = Path(a.transcript)
     else:
-        # A named project dir holds only its own; from the cwd, the same search as the checkpoint.
+        # --project-dir is taken as given: the newest transcript in it, whoever's it is. From the
+        # cwd, it is the same search as the checkpoint's.
         tr = (max(proj.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, default=None) if a.project_dir
               else find_transcript(config_dir() / "projects", [os.getcwd()]))
         if not tr:

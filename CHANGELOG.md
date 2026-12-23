@@ -62,7 +62,8 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   **Existing installs:** if your project's path has a dot, an underscore or a space, or you're on
   Windows, earlier checkpoints may have archived other projects' sessions. Check
   `orchestrator/transcripts/` and remove any that aren't yours, and their chunks in `vectors.db`.
-  To find one: the `cwd` in its first record that has one isn't this project's folder.
+  To find one: the `cwd` in its first record that has one is neither this project's folder nor a
+  folder above it and below your home folder.
   With no session id and no transcript for the project or a folder above it (the home folder and
   what's above that aren't searched, unless you name the home folder), `/checkpoint` now
   fails and says what to pass. It used to warn, archive the newest transcript of any project and
