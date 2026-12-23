@@ -52,7 +52,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 
 
 def check_command(root: Path) -> str:
-    return f"cd {shlex.quote(str(root))} && orchestrator/.venv/bin/python -m orchestrator.integrations.synapse check"
+    return f"cd {shlex.quote(root.as_posix())} && orchestrator/.venv/bin/python -m orchestrator.integrations.synapse check"
 
 
 CHECK_COMMAND = check_command(_ROOT)

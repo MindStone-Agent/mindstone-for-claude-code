@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import sys
 from collections import Counter
@@ -357,7 +358,7 @@ def test_a_group_whose_strip_would_drop_a_peer_message_is_left_alone(tmp_path, m
     groups = restrip.plan(store._conn_or_init())
     g = next(g for g in groups if any("cross-session-message" in r.text for r in g.rows))
     assert g.skip == restrip.SKIP_PEER
-    assert restrip.report(store._conn_or_init(), groups, out=open("/dev/null", "w"))["skipped"][restrip.SKIP_PEER] == 1
+    assert restrip.report(store._conn_or_init(), groups, out=open(os.devnull, "w"))["skipped"][restrip.SKIP_PEER] == 1
 
 
 def test_a_group_whose_strip_would_change_an_assistant_turn_is_left_alone(tmp_path, monkeypatch):
@@ -591,7 +592,7 @@ def test_the_dry_run_connection_cannot_write(tmp_path):
 
 
 def test_a_store_under_an_odd_path_is_read_read_only(tmp_path):
-    odd = tmp_path / "a#b?c%41d"
+    odd = tmp_path / ("a#bc%41d" if os.name == "nt" else "a#b?c%41d")  # Windows names can't hold "?"
     odd.mkdir()
     src, db, store = build(odd)
     store.close()

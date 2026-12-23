@@ -9,12 +9,17 @@ PostToolUseFailure inside and outside a subagent, SubagentStart / Stop, transcri
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import time
 from pathlib import Path
 
 import pytest
+
+if os.name == "nt":
+    pytest.skip("Fleet is off on Windows (no fork to send from); test_windows_hooks.py covers that",
+                allow_module_level=True)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_fleet_reporter import ORCH, REPORT, SECRET, SID, base, hook, make_env, synapse  # noqa: E402,F401

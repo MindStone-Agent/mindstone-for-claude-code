@@ -19,7 +19,6 @@ own location (orchestrator/hooks/session_start.py), so it keeps
 working whether invoked from any CWD.
 """
 
-import fcntl
 import hashlib
 import json
 import math
@@ -33,6 +32,10 @@ import traceback
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+# Found even when Python leaves the script's own folder off its path (PYTHONSAFEPATH, `python -P`).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import oscompat  # noqa: E402
 
 # Canonical authority base (log1p(hits) + 3*prevented) lives in memory_weight.py so
 # every substrate shares ONE hardened formula. Guarded: if the import fails we fall
@@ -1064,7 +1067,7 @@ def kick_deferred_embed() -> None:
             subprocess.Popen(
                 [sys.executable, "-c", code],
                 stdout=subprocess.DEVNULL, stderr=logf,
-                start_new_session=True,
+                **oscompat.detached(),
             )
         finally:
             logf.close()
@@ -1399,7 +1402,11 @@ SESSION_PAGES = 7
 HANDOFF_MAX_UNITS = 2 * PAGE_CHARS   # the handoff takes at most two of the pages
 HANDOFF_TAIL_UNITS = PAGE_CHARS // 2  # of which the end of the file (PreCompact's recent tail)
 RECENT_TAIL_MARKER = "## RECENT TAIL (since rich handoff)"  # = pre_compact.RECENT_TAIL_MARKER (a test pins it)
-PAGE_SHARE_DIR = Path(tempfile.gettempdir()) / f"ms4cc-session-pages-{os.getuid()}"
+if hasattr(os, "getuid"):
+    PAGE_SHARE_DIR = Path(tempfile.gettempdir()) / f"ms4cc-session-pages-{os.getuid()}"
+else:  # Windows has no uid to check. TEMP can be set to a shared folder; LOCALAPPDATA is the user's own.
+    PAGE_SHARE_DIR = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "ms4cc-session-pages"
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)  # absent on Windows, where _private_folder refuses links
 
 
 def units(text: str) -> int:
@@ -1415,6 +1422,18 @@ def _fit(text: str, size: int) -> int:
         if used > size:
             return i
     return len(text)
+
+
+def _private_folder(path: Path) -> bool:
+    """A real folder (not a link) that no other user can read or write. Windows has no uid or
+    mode bits to check: st_mode there always reads 0o777, and access comes from the ACL the
+    folder inherits from the user's own LOCALAPPDATA. So there only a link or junction is refused."""
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if oscompat.WINDOWS:
+        return not st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    return st.st_uid == os.getuid() and not st.st_mode & 0o077
 
 
 def shared_page_text(session_id: str, source: str, n: int, build, kind: str = "context") -> str:
@@ -1434,17 +1453,17 @@ def shared_page_text(session_id: str, source: str, n: int, build, kind: str = "c
         PAGE_SHARE_DIR.mkdir(mode=0o700, exist_ok=True)
         # The temp folder can be shared between users (Linux /tmp): use the folder only
         # when it is a real folder of this user that no one else can read or write.
-        st = os.lstat(PAGE_SHARE_DIR)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        if not _private_folder(PAGE_SHARE_DIR):
             raise OSError(f"{PAGE_SHARE_DIR} is not a private folder of this user")
         saved = PAGE_SHARE_DIR / f"{key}.txt"
         # O_NOFOLLOW on every open as well as the folder check: a link is never followed.
-        lock_fd = os.open(PAGE_SHARE_DIR / f"{key}.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        lock_path = PAGE_SHARE_DIR / f"{key}.lock"
+        lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | _NOFOLLOW, 0o600)
         with os.fdopen(lock_fd, "w") as lock:
             deadline = time.monotonic() + PAGE_SHARE_LOCK_SECONDS
             while True:
                 try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    oscompat.try_lock(lock.fileno())
                     break
                 except BlockingIOError:
                     if time.monotonic() > deadline:
@@ -1452,9 +1471,9 @@ def shared_page_text(session_id: str, source: str, n: int, build, kind: str = "c
                               "this page builds its own text, which may differ from the others'", file=sys.stderr)
                         return build()
                     time.sleep(0.01)
-            os.utime(lock.fileno())  # a lock in use is never old enough to prune
+            os.utime(lock.fileno() if os.utime in os.supports_fd else lock_path)  # a lock in use is never old enough to prune
             try:
-                fd = os.open(saved, os.O_RDONLY | os.O_NOFOLLOW)
+                fd = os.open(saved, os.O_RDONLY | _NOFOLLOW)
             except FileNotFoundError:
                 fd = None
             if fd is not None:
@@ -1467,7 +1486,7 @@ def shared_page_text(session_id: str, source: str, n: int, build, kind: str = "c
                 os.unlink(tmp)  # a crashed process's leftover with this pid
             except FileNotFoundError:
                 pass
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(text)
             os.replace(tmp, saved)
