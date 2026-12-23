@@ -1,0 +1,2 @@
+# Shell scripts and hashes need LF, whatever core.autocrlf says (Git for Windows sets it to true).
+* text=auto eol=lf

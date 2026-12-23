@@ -26,17 +26,23 @@
 
 # Strip managed command-entries from an event's matcher-group array, then drop
 # any group left empty.
+# $ours (optional): "<dir>/hooks/" and "<dir>/fleet/" in the other spellings these settings use for
+# the same dir (a link, other letter case, C:/proj for /c/proj), found by lib/hook_commands.py.
+def managed($orch):
+  . as $c | any(($orch + "/"), (($ARGS.named.ours // [])[]); . as $o | $c | contains($o));
+
 def strip_managed($orch):
-  map(.hooks = ((.hooks // []) | map(select((.command // "") | contains($orch + "/") | not))))
+  map(.hooks = ((.hooks // []) | map(select((.command // "") | managed($orch) | not))))
   | map(select((.hooks | length) > 0));
 
 # The status line we install: one absolute <repo>/orchestrator dir used twice, then optionally
-# the wrapped command. Anchoring on /orchestrator keeps a user's own <dir>/.venv/bin/python
-# <dir>/fleet/statusline.py from being taken for ours (and removed with Fleet off).
+# the wrapped command. Both paths are in double quotes when the dir needs it. Anchoring on
+# /orchestrator keeps a user's own <dir>/.venv/bin/python <dir>/fleet/statusline.py from being taken for ours (and removed with Fleet off).
 def is_ours_statusline:
   type == "object" and ((.command // "") | type) == "string"
   and ((.command // "") | gsub("^\\s+|\\s+$"; "")
-       | test("^(/\\S+/orchestrator)/\\.venv/bin/python \\1/fleet/statusline\\.py( --wrap-b64 [A-Za-z0-9+/=]+)?$"));
+       | test("^(/\\S+/orchestrator)/\\.venv/bin/python \\1/fleet/statusline\\.py( --wrap-b64 [A-Za-z0-9+/=]+)?$")
+         or test("^\"((/|[A-Za-z]:/)([^\"\\\\]|\\\\.)*/orchestrator)/\\.venv/bin/python\" \"\\1/fleet/statusline\\.py\"( --wrap-b64 [A-Za-z0-9+/=]+)?$"));
 
 def wrapped_b64: ((first(.command | scan("--wrap-b64 ([A-Za-z0-9+/=]+)")) // [null])[0]);
 

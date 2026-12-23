@@ -21,6 +21,15 @@ assert() { if [[ "$2" == "$3" ]]; then ok "$1"; else bad "$1 (got '$2', want '$3
 
 if ! command -v jq >/dev/null 2>&1; then echo "jq not installed"; exit 2; fi
 
+# As bootstrap.sh runs it in Git Bash: the pretend /opt paths reach jq unchanged, its files are
+# named as Windows names them, and its CRLF line ends are dropped.
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    FILTER="$(cygpath -m "$FILTER")"; TMP="$(cygpath -m "$TMP")"; HERE="$(cygpath -m "$HERE")"
+    jq() { (set -o pipefail; MSYS2_ARG_CONV_EXCL='*' command jq "$@" | tr -d '\r'); }
+    ;;
+esac
+
 # The fragment, already $ORCHESTRATOR_DIR-substituted (as bootstrap hands it to jq).
 cat > "$TMP/fragment.json" <<JSON
 {
@@ -211,6 +220,27 @@ for c in '~/tools/.venv/bin/python ~/tools/fleet/statusline.py' \
     assert "Fleet off leaves it alone: $c" "$(jq -r '.statusLine.command' "$TMP/look_off.json")" "$c"
   else bad "look-alike merge failed for $c: $(cat "$TMP/elook")"; fi
 done
+
+echo "== a path in double quotes: the status line is still ours =="
+for q in '/home/josé/app/orchestrator' '/opt/my app(1)/orchestrator' '/opt/a\$b/orchestrator' 'C:/Users/José/orchestrator'; do
+  QSL="\"$q/.venv/bin/python\" \"$q/fleet/statusline.py\""
+  jq --arg sl "$QSL" '. + {statusLine: {type: "command", command: $sl, padding: 0}}' "$TMP/fragment.json" > "$TMP/frag_q.json"
+  mq() { jq --arg orch "$ORCH" --argjson fleet "$1" --slurpfile frag "$TMP/frag_q.json" -f "$FILTER" "$2"; }
+  if mq true "$TMP/sl_user.json" > "$TMP/q1.json" 2> "$TMP/eq" && mq true "$TMP/q1.json" > "$TMP/q2.json" 2>> "$TMP/eq" \
+     && mq false "$TMP/q2.json" > "$TMP/q3.json" 2>> "$TMP/eq"; then
+    assert "re-run doesn't wrap ourselves: $q" "$(jq -c .statusLine "$TMP/q2.json")" "$(jq -c .statusLine "$TMP/q1.json")"
+    assert "Fleet off gives the user's back: $q" "$(jq -cS .statusLine "$TMP/q3.json")" "$(jq -cS .statusLine "$TMP/sl_user.json")"
+  else bad "quoted-path merge failed for $q: $(cat "$TMP/eq")"; fi
+done
+c='"/a b/orchestrator/.venv/bin/python" "/c d/orchestrator/fleet/statusline.py"'
+jq -n --arg c "$c" '{statusLine: {type: "command", command: $c}}' > "$TMP/q4.json"
+assert "two different quoted dirs are the user's, and left alone" "$(merge_sl_off "$TMP/q4.json" | jq -r .statusLine.command)" "$c"
+
+echo "== hooks under another spelling of the same dir (\$ours, from lib/hook_commands.py) =="
+jq -n '{hooks: {Stop: [{matcher: "*", hooks: [{type: "command", command: "/link/.venv/bin/python /link/hooks/session_end.py"},
+  {type: "command", command: "/link/.venv/bin/python /home/user/mine.py"}]}]}}' > "$TMP/spelled.json"
+assert "ours is replaced, the user's script is kept" "$(jq -c --arg orch "$ORCH" --argjson ours '["/link/hooks/"]' --slurpfile frag "$TMP/fragment.json" \
+  -f "$FILTER" "$TMP/spelled.json" | jq -c '[.hooks.Stop[].hooks[].command]')" "[\"/link/.venv/bin/python /home/user/mine.py\",\"$ORCH/.venv/bin/python $ORCH/hooks/session_end.py\"]"
 
 echo "== the REAL settings.fragment.json, substituted as bootstrap does =="
 REAL="$HERE/../settings.fragment.json"

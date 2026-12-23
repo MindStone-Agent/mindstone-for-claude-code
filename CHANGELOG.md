@@ -48,6 +48,50 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   The transcripts aren't changed, and the snapshot keeps every old chunk.
 
 ### Fixed
+- **MS4CC installs on Windows (Git Bash).** `install.sh` stopped at once without `rsync`, which Git for
+  Windows doesn't have, and `bootstrap.sh` could not have finished:
+  - **Without rsync** the engine folders are mirrored with `cp` and swapped in by renames, so a folder
+    in use leaves the old engine whole.
+  - **Python:** the first of `python3` and `python` that really runs (on Windows `python3` is often
+    a Store shortcut that does nothing). `.venv/bin` is a junction to `.venv/Scripts`, so every
+    command, hook and doc that names `.venv/bin/python` works unchanged.
+  - **Real links:** `ln -s` in Git Bash makes a copy, so the memory folder Claude Code writes to would
+    have split from the real one. It is a junction there. Commands are copied when Windows refuses
+    file links, and the output says so. An earlier `.backup` of a user's file is never overwritten.
+  - **No duplicate hooks:** Git Bash rewrote the `/c/...` path handed to `jq`, so a re-run recognized
+    none of our own hooks and added all 68 again each time.
+  - **Letters like é** in the project, user or temp folder: `jq` on Windows can't open a filter or a
+    slurped file there, so it gets short relative names and reads `settings.json` from stdin.
+  - **Synapse setup** wrote `C:\Users\...`, whose backslashes the shell drops. It replaces such an entry.
+  - **Settings it can't read:** Synapse setup took a settings.json that isn't valid JSON, or has a byte
+    order mark, for an empty one and wrote over it after a backup. It now accepts the mark, and
+    otherwise stops and leaves the file as it is.
+  Thanks to @poncema4 for this fix.
+- **Hook commands are written, and recognized as ours, in one place** (`lib/hook_commands.py`), for
+  bootstrap and Synapse setup on every platform:
+  - A path with a space, an apostrophe, `$`, a backtick or anything else the shell would split or
+    change is quoted and escaped. With a space, the install used to finish and no hook could run. A
+    path of ASCII letters, digits and `_./:@%+,-` is written as before.
+  - A hook that names a file in this install's `hooks/` or `fleet/` through a link, or in other letter
+    case (where the volume ignores case), is now recognized as ours. Bootstrap run under
+    a second name of the same folder used to add every hook again.
+  - The Fleet status line is recognized with a quoted path too, so a re-run doesn't wrap it in itself.
+    It is still not installed when the path has whitespace.
+  Thanks to @poncema4 for this fix.
+- **bootstrap leaves a user's file alone when it can't do better:** `IDENTITY.md`, `USER.md` and
+  `LOG.md` in the config folder are moved to `.backup` only once the link that replaces them exists,
+  and a `settings.json` that isn't UTF-8 stops the merge with a message (`jq` replaced each letter it
+  couldn't read, and saved that).
+  Thanks to @poncema4 for this fix.
+- **bootstrap links the memory folder under the name Claude Code uses** when the project's path has a
+  dot, an underscore or a space (any platform), and both it and Synapse setup follow
+  `CLAUDE_CONFIG_DIR`. An install at such a path gets a new, correct link, unless Claude Code already
+  made a real `memory` folder there: bootstrap leaves that alone and says so, as before.
+  Thanks to @poncema4 for this fix.
+- **`.gitattributes` keeps LF line endings** in a Windows checkout.
+  `test_install_end_to_end.sh` installs twice into a throwaway home and runs every hook;
+  `test_bootstrap.sh` checks what bootstrap does to a user's own files and settings.
+  Thanks to @poncema4 for this fix.
 - **Files, pipes and output are UTF-8 on Windows too.** Python's default there is the ANSI code page.
   One emoji in a memory file stopped SessionStart from loading anything, with exit code 0: no
   identity and no rules. Dashes and quotes came back garbled, and each rewrite of a memory file
