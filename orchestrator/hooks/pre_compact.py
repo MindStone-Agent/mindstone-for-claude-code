@@ -37,6 +37,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from transcript_mirror import mirror
+
 HOOK_FILE = Path(__file__).resolve()
 ORCHESTRATOR_DIR = HOOK_FILE.parent.parent
 TRANSCRIPTS_DIR = ORCHESTRATOR_DIR / "transcripts"
@@ -96,9 +98,7 @@ def _archive_transcript(tp: Path) -> Path | None:
     try:
         TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
         dest = TRANSCRIPTS_DIR / f"{tp.stem}.jsonl"
-        if dest.exists() and dest.stat().st_mtime >= tp.stat().st_mtime:
-            return dest
-        shutil.copy2(tp, dest)
+        mirror(tp, dest)  # appends the new bytes; full copy only when dest isn't a prefix
         return dest
     except Exception as e:
         print(f"[pre_compact] archive failed ({e})", file=sys.stderr)

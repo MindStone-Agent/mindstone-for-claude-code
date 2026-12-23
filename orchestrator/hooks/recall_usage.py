@@ -22,6 +22,9 @@ Schema — one JSON object per line at orchestrator/transcripts/recall_usage.jso
   rank             0-based position in the FINAL ordering the caller produced
   authority_factor per-turn re-rank multiplier applied (auto only; null on manual/raw)
   injected         whether this chunk made it into the context that was surfaced
+
+A prompt the auto path skips as a harness event (#165) gets one line of its own, with
+no query text: {"ts", "path": "auto-skip", "kind": "notice" | "command"}.
 """
 
 from __future__ import annotations
@@ -29,6 +32,12 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:  # hooks dir is on sys.path for every caller
+    from scrubber import scrub as _scrub
+except Exception:  # pragma: no cover - fail closed: never log a raw query
+    def _scrub(_text: str) -> str:
+        return ""
 
 ORCHESTRATOR_DIR = Path(__file__).resolve().parent.parent
 LOG_PATH = ORCHESTRATOR_DIR / "transcripts" / "recall_usage.jsonl"
@@ -42,7 +51,9 @@ def log(path_kind: str, query: str, records: list[dict]) -> None:
         if not records:
             return
         ts = datetime.now(tz=timezone.utc).isoformat()
-        q = (query or "")[:QUERY_CAP]
+        # Scrub THEN truncate: a token straddling the cap would otherwise
+        # survive as an unmatched prefix.
+        q = _scrub(query or "")[:QUERY_CAP]
         LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         lines = []
         for rec in records:
@@ -63,4 +74,16 @@ def log(path_kind: str, query: str, records: list[dict]) -> None:
             f.write("\n".join(lines) + "\n")
     except Exception:
         # Fail-open: usage logging must never break a recall path.
+        return
+
+
+def log_skip(kind: str) -> None:
+    """One line per prompt the auto path skipped as a harness event, so wrong skips can
+    be counted later. Carries no query text. Never raises."""
+    try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        row = {"ts": datetime.now(tz=timezone.utc).isoformat(), "path": "auto-skip", "kind": kind}
+        with LOG_PATH.open("a") as f:
+            f.write(json.dumps(row) + "\n")
+    except Exception:
         return

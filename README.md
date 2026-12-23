@@ -29,7 +29,7 @@ This changes that. You clone the repo, run one script, and your Claude Code now:
 - **Surfaces relevant past context semantically** — when you ask a question, the orchestrator is given top-K chunks from memory and past transcripts that semantically match what you just asked. Not keyword matching. Actual similarity.
 - **Tracks which memories actually prevented mistakes** (Option D flow at `/checkpoint`) so memory weights sharpen over time.
 - **Survives machine migration** — everything lives in your repo; clone + bootstrap on a new machine and your orchestrator is alive.
-- **Carries engineering-discipline canon** — `AGENTS.md` ships an always-loaded set of universal discipline gates (recon-before-pickup, ticket-fidelity, mandatory independent adversarial QA, verify-before-done, git safety) that bind the orchestrator and every subagent. See the [Verification Loop](https://mindstoneagent.ai/verification-loop) for the gate-by-gate walkthrough and [MS4CC docs](https://mindstoneagent.ai/docs/ms4cc/verification-discipline) for the summary.
+- **Carries engineering-discipline canon** — `AGENTS.md` ships an always-loaded set of universal discipline gates (recon-before-pickup, ticket-fidelity, mandatory independent adversarial QA, verify-before-done, checks that can fail, git safety) that bind the orchestrator and every subagent. See the [Verification Loop](https://mindstoneagent.ai/verification-loop) for the gate-by-gate walkthrough and [MS4CC docs](https://mindstoneagent.ai/docs/ms4cc/verification-discipline) for the summary.
 
 The orchestrator has agency in the MindStone sense: it does work directly when judgment matters, and delegates to subagents when parallelism or context-isolation is the specific tool.
 
@@ -130,7 +130,7 @@ onboarding/                  # Templates for new orchestrators
 
 | Hook | When | What it does |
 |---|---|---|
-| **SessionStart** | Session begin | Inject identity + user + critical memories + weighted top-N memories + LOG tail. On `source==compact`, replays `.handoff.md` as post-compaction context and kicks a detached background embed of the archived transcript. |
+| **SessionStart** | Session begin | Inject identity + user + critical memories + weighted top-N memories + LOG tail, plus the lines of Claude Code's auto-memory `MEMORY.md` that its 200-line / 25KB load limit cuts off, in up to 40 pages of their own (past that, the last page names the rest). On `source==compact`, replays `.handoff.md` as post-compaction context and kicks a detached background embed of the archived transcript. |
 | **UserPromptSubmit** | Per user turn | Semantic recall from vector store based on the user's prompt. At 85% context (`CAIRN_COMPACT_THRESHOLD=0.85`), injects a danger-zone directive: the orchestrator writes a rich handoff to `orchestrator/transcripts/.handoff.md` and runs the `/checkpoint` judgment (LOG entry, new memories), but does NOT embed (that is deferred). |
 | **PreCompact** | Before any compaction | **Compaction-handoff linchpin.** Archives the live transcript JSONL and appends a `## RECENT TAIL` section to `.handoff.md` from the JSONL tail — capturing work done between the 85% rich handoff and the actual compaction cliff. No model call; no embed. Runs before ANY compaction (harness-auto or manual), making it the threshold-independent safety floor. |
 | **Stop** | Per turn completion | Archives the session JSONL. Does NOT embed (re-embedding per turn runs the machine hot). Embedding is deferred to `/checkpoint` and the post-compaction background embed. Also auto-increments `hits` on cited memories and appends a one-line entry to `LOG.md`. |
@@ -206,7 +206,54 @@ It also **additively merges** the two Synapse hooks (`synapse_session_start.py`,
 /synapse-deactivate      # disable per-turn surfacing
 ```
 
-While active, the `synapse_user_prompt_submit.py` hook surfaces any new `@<handle>` mentions on each turn as a `<synapse-digest>` block alongside semantic recall. The cursor advances on each fetch, so already-surfaced mentions don't repeat.
+While active, the `synapse_user_prompt_submit.py` hook surfaces any new `@<handle>` mentions on each turn as a `<synapse-digest>` block alongside semantic recall. The cursor advances on each fetch, so already-surfaced mentions don't repeat. Each Claude Code session has its own cursor file (`~/.synapse/<handle>.cursor.<session_id>.json`; the SessionStart hook pins each configured channel there, and any other channel is seeded from the shared `<handle>.cursor.json` on the first prompt, so it can replay older mentions once), so several sessions open at once no longer consume each other's mentions; idle session files are deleted after 14 days. Known limit: after a Claude Code resume, `CLAUDE_CODE_SESSION_ID` in the Bash tool keeps the original id while the hooks get the new one, so the `fetch` CLI and the hooks use different cursor files: a mention can surface twice, never be lost (#138). Both digests stay under Claude Code's 10,000-character hook limit: your own posts are left out, long bodies are cut, and anything left out is counted with a `check --since` command that prints it again (the cursor has already moved past it). Session start also leaves out mentions older than 24 hours, and says how many (#166).
+
+### Fleet status board (Phase 0, [synapse#31](https://github.com/MindStone-Agent/synapse/issues/31))
+
+Optional, **off by default**. `orchestrator/fleet/` reports this agent's own Claude Code sessions to Synapse's read-only Fleet board, so a human can see every agent's sessions at once: working, idle, needs you, context %, model, cost.
+
+Turn it on in `orchestrator/config/synapse.toml`:
+
+```toml
+[fleet]
+enabled = true
+# machine = "clints-mac-mini"   # optional; defaults to the short hostname
+```
+
+Then re-run `./orchestrator/bootstrap.sh`, which installs the Fleet status line (below). The hooks need no re-run: they read the setting each time.
+
+**Only the agent's own sessions report.** The hooks live in `~/.claude/settings.json`, which every Claude Code session on the machine shares, so a session sends nothing unless it is marked as the agent's (a person's own sessions on the same machine stay silent, at no network cost). Two ways to mark one:
+
+- **At launch:** start the agent with `MS4CC_FLEET_AGENT=<handle>` in its environment, the same handle as `[synapse] handle`. A session started with any other value sends nothing, whatever else is set. The mark covers every session of that process (`/clear` keeps it) and is inherited by everything the agent starts: a nested `claude`, a tmux server and any window later opened in it. Never put it in `settings.json`'s `env` block, which would mark every session on the machine.
+- **A session already running claims itself:** from inside it, through the Bash tool, run `<MS4CC>/orchestrator/.venv/bin/python <MS4CC>/orchestrator/fleet/claim.py` with the checkout's full path, since the Bash tool runs in the project (`--release` to stop, `--list` to see the claimed ids). It records the session id (`CLAUDE_CODE_SESSION_ID`) in `~/.synapse/fleet-sessions/<handle>`. A claim ends with its session: SessionEnd (which `/clear` also fires) releases it, so a new session, a fork or a resumed one (`claude --continue` reuses the id) claims again.
+
+- **What it sends** (`POST /v1/fleet/events`, with the agent's own token): session start and end, turn start and end (an API error ends a turn too), tool **names** (at most one every 5 s), subagent start and stop (a subagent's API error stops only that subagent), task created and completed (subject secret-scrubbed, at most 120 chars), needs-input prompts (permission, elicitation, agent and teammate input requests, and the idle reminder Claude Code sends after a minute of waiting, which the board shows as idle), compaction, and from the status line at most every 10 s: context %, context window, cost, model, 5-hour and 7-day rate-limit %, permission mode.
+- **What it never sends** (unless you also turn on the activity layer below): prompt text, tool inputs, tool outputs, assistant messages, paths (only the cwd's last component). Each payload is built field by field from an allow-list; nothing is copied from the hook input wholesale. Task subjects are the one model-written text sent: they pass the framework scrubber and a stricter pass for secret-shaped words, but that is a heuristic, and a secret written as plain prose in a task subject can still get through.
+- **No waiting on the network.** Hooks are `async` command hooks, and the send happens in a detached process: 3 s per socket operation, 5 s for a status send (10 s when the activity layer also reads the transcript), and one retry after a 429 that waits at most 2 s within that time. With Synapse down, every hook still returns at once; a failed send is dropped.
+- **Use https.** The agent's token goes in every request. Bootstrap warns when `base_url` is plain `http://` to anything but localhost.
+- **Status line.** While Fleet is on, bootstrap installs `fleet/statusline.py` as the `statusLine`. If you already have one, it is **wrapped, not replaced**: your command runs under `/bin/sh` (as Claude Code runs it) with the same input, and its output bytes, exit code and stderr pass through unchanged. Re-running bootstrap doesn't wrap twice. If your command runs past 5 s, its process group is killed (a child that starts its own session survives), and the short MS4CC bar (model, context %, cost) shows instead. The wrapper runs on the MS4CC venv's python, so a deleted or broken venv blanks your bar too until bootstrap is re-run. Bootstrap skips the status line if the orchestrator path contains whitespace.
+- **Turning it off, or rolling back.** Set `enabled = false` (or remove `[fleet]`) and re-run bootstrap: it puts your own status line back (the same command and settings; a missing `type` comes back as `"command"`), or removes the MS4CC one if you had none, and says which it did. **Do this before checking out an MS4CC release without Fleet**: an older bootstrap doesn't know to unwrap it, and once `fleet/statusline.py` is gone the bar is blank. If that has already happened, restore `statusLine` from the `settings.json.backup.*` bootstrap writes, or decode your command: `echo <the text after --wrap-b64> | base64 -d`.
+- **Status updates** are sent at most every 10 s; an update inside that window is held and sent when it ends, so the last one of a turn isn't lost. The permission mode comes from hook events (the status line doesn't carry it), so a mode change shows from the next event.
+- **Scope.** The hooks are global, so every Claude Code session this macOS user runs (any project, and scripted `claude -p` runs) reports under the one handle in `synapse.toml`. POSIX only: the sender forks, and where it can't, events are dropped. Re-running `synapse setup` keeps your `[fleet]` table.
+
+#### Activity layer (opt-in, `[fleet] activity = true`)
+
+Adds what each agent is doing to the board (synapse#31, scope change of 2026-11-03):
+- **Tool calls**, each as `tool.started` and `tool.finished` (not sampled), shaped per tool, redacted, then capped (input 4 KB, output 16 KB, head and tail):
+  - Bash: the command; stdout and stderr.
+  - Agent: the subagent type, description and prompt; the subagent's report.
+  - Write: the path and line count; then the content.
+  - Edit, MultiEdit: the path; then each edit as `--- old` / `+++ new`, each side capped on its own.
+  - NotebookEdit: the notebook path and edit mode; then the new cell source.
+  - Read: the path and range; a line count. **Never the file's contents.**
+  - Glob, Grep: the pattern; the matches. WebFetch: the URL; the result.
+  - AskUserQuestion: the questions; "answered". **Never your answers.**
+  - Any other tool: its input and output as compact JSON.
+- **The agent's own replies**: text blocks of `assistant` lines, tailed from the transcript from the session's start (no history), and a subagent's from its own transcript, before each tool call as well as after it, each stamped with the time it was written. Your prompts are never read or sent; neither are thinking blocks.
+- **The subagent tree**: `subagent.started` names the Agent call that launched it and its description.
+- **Redaction** runs on the machine before the preview is cut: the server's own redaction, carried unchanged (the framework scrubber, then rules for credential headers of any scheme, secret-named keys in env, YAML and JSON, passwords given as command arguments, `.netrc` and `.pgpass` lines, Kubernetes Secrets, private keys and vendor tokens), then the reporter's additions. An unknown tool's JSON is redacted string by string before it is serialised, then again as a whole. Text over 256 KB is scanned only in its first and last 128 KB, which are all a preview can show. These are heuristics: a secret in a shape they don't know gets through. The server redacts again.
+- **Transport:** activity is sent only over https, or to a localhost `base_url` (never through a proxy). Over plain http to another host it stays off and the status layer carries on; `synapse status` says so.
+- The transcript tail and the sends run in the detached sender, never in the hook.
 
 ### Sync `await` primitive ([Synapse#7](https://github.com/R1ngZer0/synapse/issues/7))
 
@@ -240,7 +287,7 @@ orchestrator/
 ├── integrations/synapse/
 │   ├── client.py               # stdlib HTTP wrapper (urllib + tomllib only)
 │   ├── config.py               # load synapse.toml + per-handle token
-│   ├── state.py                # active flag + per-channel cursor (~/.synapse/)
+│   ├── state.py                # active flag + per-channel and per-session cursors (~/.synapse/)
 │   └── cli.py                  # the `python -m orchestrator.integrations.synapse` entry
 └── hooks/
     ├── synapse_session_start.py        # SessionStart greeting digest

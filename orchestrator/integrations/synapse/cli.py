@@ -21,13 +21,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .client import SynapseClient, SynapseError
+from .client import SynapseClient, SynapseError, cursor_before
 from .config import (
     CONFIG_PATH,
     HOME_SYNAPSE,
@@ -37,10 +38,14 @@ from .config import (
 )
 from .state import (
     activate,
+    current_session_id,
     deactivate,
     is_active,
+    load_session_cursors,
     read_cursor,
+    session_cursor_path,
     write_cursor,
+    write_session_cursors,
 )
 
 
@@ -77,6 +82,31 @@ def _fmt_time(iso: str) -> str:
         return ts.astimezone().strftime("%H:%M:%S")
     except ValueError:
         return iso
+
+
+# Every character a reader may take as a line break: str.splitlines' set, so a Python
+# consumer's split is covered as well as grep's (the digest uses the same, hooks/synapse_digest.py).
+_BREAKS = re.compile("\r\n|[\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
+# Controls that can move a terminal's cursor or hide text (a backspace, an escape sequence).
+_CONTROLS = re.compile("[\x00-\x08\x0e-\x1b\x1f\x7f-\x84\x86-\x9f]")
+_BODY_LINE = "    | "
+
+
+def _visible(text: str) -> str:
+    """Terminal controls shown as \\xNN, so a body can't hide the marker on a terminal."""
+    return _CONTROLS.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+
+
+def _one_line(field: object) -> str:
+    """A server-given header field (sender, channel, time, id, cursor) on one line, controls shown (#128)."""
+    return _visible(_BREAKS.sub(" ", str(field)))
+
+
+def _body_lines(body: str) -> str:
+    """A body with its continuation lines marked, so no line of it reads as another
+    message, a match header or this command's own output (#128). A reader or a script
+    can then trust any line that doesn't start with the marker."""
+    return _visible(_BREAKS.sub("\n", body)).replace("\n", "\n" + _BODY_LINE)
 
 
 # --- subcommands ---------------------------------------------------
@@ -203,6 +233,31 @@ def _merge_synapse_hooks_into_settings() -> dict:
     }
 
 
+def _kept_fleet_lines(path: Path) -> list[str]:
+    """The `[fleet]` table of an existing synapse.toml, re-emitted so `setup` doesn't drop it.
+
+    Only the keys Fleet reads (`enabled`, `activity`, `machine`) are carried over, with their
+    types checked; anything unreadable is left out rather than guessed at."""
+    try:
+        import tomllib
+        with path.open("rb") as f:
+            fleet = tomllib.load(f).get("fleet")
+    except Exception:
+        return []
+    if not isinstance(fleet, dict):
+        return []
+    lines = ["[fleet]"]
+    if isinstance(fleet.get("enabled"), bool):
+        lines.append(f"enabled = {'true' if fleet['enabled'] else 'false'}")
+    if isinstance(fleet.get("activity"), bool):
+        lines.append(f"activity = {'true' if fleet['activity'] else 'false'}")
+    if isinstance(fleet.get("machine"), str):
+        # ensure_ascii=False: an ASCII-escaped emoji is a surrogate pair, which TOML rejects.
+        # TOML forbids raw U+007F, which ensure_ascii=False would otherwise write out.
+        lines.append(f"machine = {json.dumps(fleet['machine'], ensure_ascii=False).replace(chr(0x7f), chr(92) + 'u007f')}")
+    return lines + [""] if len(lines) > 1 else []
+
+
 def cmd_setup(_args: argparse.Namespace) -> int:
     """Interactive setup — replaces the manual config + token-paste dance.
 
@@ -311,7 +366,7 @@ def cmd_setup(_args: argparse.Namespace) -> int:
         "fresh_session_seconds = 43200",
         "http_timeout = 5",
         "",
-    ]
+    ] + _kept_fleet_lines(CONFIG_PATH)  # Fleet's opt-in survives a re-run of setup
     CONFIG_PATH.write_text("\n".join(config_lines), encoding="utf-8")
 
     # Write token.
@@ -395,6 +450,23 @@ def _scope_grants(scopes: list[str], want: str) -> bool:
     return False
 
 
+def _fleet_status(path: Path, base_url: str) -> tuple[str, str]:
+    """(fleet, activity) as `synapse status` shows them, with the reason when activity is off."""
+    try:
+        import tomllib
+        with path.open("rb") as f:
+            fleet = tomllib.load(f).get("fleet")
+    except Exception:
+        return "off", "off"
+    if not isinstance(fleet, dict) or fleet.get("enabled") is not True:
+        return "off", "off"
+    if fleet.get("activity") is not True:
+        return "on", "off"
+    from orchestrator.fleet.common import activity_transport_ok  # the reporter's own check
+    ok = activity_transport_ok(base_url)
+    return "on", "on" if ok else "OFF: activity = true, but base_url is not https or localhost (status only)"
+
+
 def cmd_status(_args: argparse.Namespace) -> int:
     cfg = load_config()
     if cfg is None:
@@ -407,8 +479,15 @@ def cmd_status(_args: argparse.Namespace) -> int:
     print(f"  active         : {is_active(cfg)}")
     print(f"  token present  : {cfg.read_token() is not None}")
     print(f"  token path     : {cfg.token_path}")
+    fleet, activity = _fleet_status(CONFIG_PATH, cfg.base_url)
+    print(f"  fleet          : {fleet}")
+    print(f"  fleet activity : {activity}")
     cursor_path = cfg.cursor_path
     print(f"  cursor file    : {cursor_path}{' (present)' if cursor_path.exists() else ' (none)'}")
+    sid = current_session_id()
+    if sid:
+        session_path = session_cursor_path(cfg, sid)
+        print(f"  session cursor : {session_path}{' (present)' if session_path.exists() else ' (none yet)'}")
 
     token = cfg.read_token()
     if token:
@@ -459,11 +538,24 @@ def cmd_check(args: argparse.Namespace) -> int:
     if not channel:
         _bail("synapse: no channel given and no channels configured")
         return 1
+    mentions = bool(getattr(args, "mentions", False))
+    since = getattr(args, "since", None)
+    if since:
+        # A timestamp (what a digest's note gives) becomes a cursor starting at it; anything
+        # else is passed through as a cursor.
+        try:
+            since = cursor_before(since)
+        except ValueError:
+            pass
     try:
+        # --since reads forward from a point (what a digest's "left out" note gives); without
+        # it, the newest --limit messages.
         page = client.list_messages(
             channel,
             limit=args.limit,
-            order="desc",
+            mentions_me=mentions,
+            since=since,
+            order="asc" if since else "desc",
         )
     except SynapseError as e:
         _bail(f"synapse: check failed ({e})")
@@ -471,11 +563,13 @@ def cmd_check(args: argparse.Namespace) -> int:
     if not page.messages:
         print(f"#{channel}: (no messages)")
         return 0
-    # API gave DESC; show oldest-first.
-    for m in reversed(page.messages):
+    # Show oldest-first either way.
+    for m in (page.messages if since else reversed(page.messages)):
         ts = _fmt_time(m.created_at)
         prefix = "@" if cfg.handle in m.mentioned_handles else " "
-        print(f"{prefix} {ts} {m.sender_handle:>12s}: {m.body}")
+        print(f"{prefix} {_one_line(ts)} {_one_line(m.sender_handle):>12s}: {_body_lines(str(m.body or ''))}")
+    if since and getattr(page, "next_cursor", None):
+        print(f"(more: run again with --since {_one_line(page.next_cursor)})")
     return 0
 
 
@@ -484,6 +578,12 @@ def cmd_fetch(args: argparse.Namespace) -> int:
 
     Used by the hooks. Outputs JSON-line digest on stdout, one per
     message, plus a final empty line — easy to consume from a hook.
+
+    Inside a Claude Code session (CLAUDE_CODE_SESSION_ID set) the cursor is
+    that session's own, seeded from the shared one, so another open session
+    cannot consume this session's mentions or the other way round. Without a
+    session id the shared cursor is used, as before. Nothing is written unless
+    --advance-cursor is given.
     """
     cfg = _require_config()
     client = _client(cfg)
@@ -493,9 +593,14 @@ def cmd_fetch(args: argparse.Namespace) -> int:
 
     import json as _json
 
+    session_id = current_session_id()
+    session_cursors = load_session_cursors(cfg, session_id) if session_id else {}
+
     any_emitted = False
     for slug in channels:
-        cursor = read_cursor(cfg, slug)
+        cursor = session_cursors.get(slug) if session_id else None
+        if cursor is None:
+            cursor = read_cursor(cfg, slug)
         try:
             page = client.list_messages(
                 slug,
@@ -524,8 +629,22 @@ def cmd_fetch(args: argparse.Namespace) -> int:
             )
             any_emitted = True
 
-        if args.advance_cursor and page.head_cursor:
-            write_cursor(cfg, slug, page.head_cursor)
+        # With a session id, advancing also pins the seed on a first fetch that
+        # returned nothing, so later moves of the shared cursor cannot change
+        # what this session sees.
+        new_cursor = page.head_cursor or (cursor if session_id and slug not in session_cursors else None)
+        if args.advance_cursor and new_cursor:
+            if session_id:
+                previous = session_cursors.get(slug)
+                session_cursors[slug] = new_cursor
+                if not write_session_cursors(cfg, session_id, session_cursors):
+                    # Not saved: roll back so the mentions repeat next time.
+                    if previous is None:
+                        session_cursors.pop(slug, None)
+                    else:
+                        session_cursors[slug] = previous
+            else:
+                write_cursor(cfg, slug, new_cursor)
 
     if not any_emitted and args.verbose:
         print(_json.dumps({"info": "no new messages"}), flush=True)
@@ -566,8 +685,8 @@ def cmd_await(args: argparse.Namespace) -> int:
         return 1
 
     print(
-        f"synapse: matched [{msg.id[:8]}…] from {msg.sender_handle} "
-        f"in #{msg.channel} at {_fmt_time(msg.created_at)}"
+        f"synapse: matched [{_one_line(msg.id[:8])}…] from {_one_line(msg.sender_handle)} "
+        f"in #{_one_line(msg.channel)} at {_one_line(_fmt_time(msg.created_at))}"
     )
     if args.json:
         import json as _json
@@ -589,7 +708,8 @@ def cmd_await(args: argparse.Namespace) -> int:
         preview = msg.body if args.full else msg.body[:500]
         if not args.full and len(msg.body) > 500:
             preview += f"… ({len(msg.body)} chars total — use --full for entire body)"
-        print(preview)
+        # Every line of the body is marked: its first line follows the match header.
+        print(_BODY_LINE + _body_lines(preview))
     return 0
 
 
@@ -615,6 +735,9 @@ def main(argv: list[str] | None = None) -> int:
     p_check = sub.add_parser("check", help="Show recent messages on a channel")
     p_check.add_argument("--channel")
     p_check.add_argument("--limit", type=int, default=20)
+    p_check.add_argument("--mentions", action="store_true",
+                         help="Only messages that mention you (what the hooks fetch)")
+    p_check.add_argument("--since", help="Only messages after this timestamp, oldest first")
 
     p_fetch = sub.add_parser(
         "fetch", help="Fetch since-cursor (hook-friendly JSON output)"

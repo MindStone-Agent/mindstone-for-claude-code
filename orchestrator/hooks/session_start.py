@@ -6,6 +6,7 @@ Runs at every Claude Code session start. Injects:
   2. Memory files flagged `critical: true` or `evergreen: true`
   3. Top-N weighted project memories routed by the current working directory
   4. A recent LOG.md tail for session-to-session continuity
+  5. The lines of Claude Code's own auto-memory index (MEMORY.md) that its load limit cuts off
 
 If IDENTITY.md doesn't exist, treats it as first-run: emits an onboarding
 invitation pointing the new orchestrator at onboarding/.
@@ -18,11 +19,16 @@ own location (orchestrator/hooks/session_start.py), so it keeps
 working whether invoked from any CWD.
 """
 
+import fcntl
+import hashlib
 import json
 import math
 import os
 import re
+import stat
 import subprocess
+import tempfile
+import time
 import traceback
 import sys
 from datetime import datetime, timezone
@@ -94,8 +100,16 @@ TIER_LOG = 70        # continuity tail
 LAST_ASSEMBLY: dict = {}
 
 
+# Paged output (see PAGE_CHARS). When set, the budget is what the pages can hold after the
+# handoff, and the clock assembly sees is frozen so every page's process builds the same text.
+PAGE_BUDGET: int | None = None
+NOW_OVERRIDE: datetime | None = None
+
+
 def context_budget_chars() -> int:
-    """Effective budget: env override wins, else the measured default."""
+    """Effective budget: the page capacity in paged mode, else env override, else the default."""
+    if PAGE_BUDGET is not None:
+        return PAGE_BUDGET
     raw = os.environ.get("MS4CC_CONTEXT_BUDGET_CHARS")
     if raw:
         try:
@@ -456,7 +470,7 @@ def assemble_context(active_projects: set) -> str:
     and cannot even read the error explaining why. See §4.3 of
     docs/design/context-budget-and-memory-tiering.md.
     """
-    now = datetime.now(tz=timezone.utc)
+    now = NOW_OVERRIDE or datetime.now(tz=timezone.utc)
     items: list[dict] = []
     # Resolved once, up front: the index tier needs it to size its allocation
     # BEFORE admission runs, not just at the admission step.
@@ -592,7 +606,18 @@ def assemble_context(active_projects: set) -> str:
         # hold at small budgets as well as large ones.
         spent_above = sum(len(i["text"]) + len("\n\n---\n\n")
                           for i in items if i["tier"] < TIER_INDEX)
-        allocation = max(0, min(int(budget_for_index * memory_index_mod.INDEX_ALLOCATION_FRACTION),
+        # Every name before any narrative body (#168): the share caps the DESCRIPTIONS, never
+        # the roster. With the paged budget, 40% can be less than the names alone cost, and
+        # sizing to the share would hide names while the room left went to narrative bodies.
+        # So the index gets at least the roster (plus its footnote), still capped by what is
+        # left after identity, the user and the constitution; only a store whose names alone
+        # don't fit there lists fewer, with the count.
+        share = int(budget_for_index * memory_index_mod.INDEX_ALLOCATION_FRACTION)
+        # A memory_index without roster_floor (a partial deploy) keeps the old sizing rather
+        # than raising: assembly must never fall to the minimal context over a missing helper.
+        roster_floor = getattr(memory_index_mod, "roster_floor", None)
+        floor = roster_floor(memories) if roster_floor else 0
+        allocation = max(0, min(max(share, floor),
                                 budget_for_index - spent_above - len("\n\n---\n\n")))
         index_text, index_stats = memory_index_mod.build_index(memories, allocation)
         if index_text:
@@ -645,9 +670,15 @@ def assemble_context(active_projects: set) -> str:
     admitted: list[dict] = []
     omitted: list[dict] = []
     used = 0
+    # #168: no narrative body while any memory's name is unlisted. The allocation alone can't
+    # promise it: the index stops at the first name that doesn't fit, and a short body can still
+    # fit in the few characters that leaves. A required item is never held back.
+    names_hidden = bool(index_stats.get("unlisted"))
     for item in sorted(items, key=lambda i: i["tier"]):
         cost = len(item["text"]) + (len(SEP) if admitted else 0)
-        if item["required"] or used + cost <= budget:
+        if names_hidden and item["tier"] == TIER_CRITICAL and not item["required"]:
+            omitted.append(item)
+        elif item["required"] or used + cost <= budget:
             admitted.append(item)
             used += cost
         else:
@@ -904,7 +935,7 @@ def read_hook_input() -> dict:
         return {}
 
 
-def handoff_block(source: str) -> str:
+def handoff_block(source: str, max_units: int | None = None) -> str:
     """Surface the handoff the previous session left in .handoff.md so continuity
     survives ANY context boundary — a compaction, a fresh relaunch (startup), or a
     --resume. Framing adapts to the source: a compaction produces a lossy summary,
@@ -936,16 +967,41 @@ def handoff_block(source: str) -> str:
                 "read it FIRST and resume from it. If you're starting something unrelated, just register",
                 f"where things stood and proceed — don't force it. Full file: `{HANDOFF_PATH}`.",
             ]
-        return "\n".join([
-            '<session-handoff priority="CRITICAL">',
-            *intro,
-            "",
-            content,
-            "</session-handoff>",
-        ])
+        frame = ['<session-handoff priority="CRITICAL">', *intro, "", "", "</session-handoff>"]
+        if max_units is not None:
+            content = cap_handoff(content, max(0, max_units - units("\n".join(frame))))
+        return "\n".join([*frame[:-2], content, frame[-1]])
     except Exception as e:
         print(f"[session_start] handoff read failed ({e})", file=sys.stderr)
         return ""
+
+
+def cap_handoff(content: str, room: int) -> str:
+    """The handoff within `room` UTF-16 units: in paged mode identity, the user and the
+    constitution follow it, and a handoff of any size must not push them off the last page.
+    Keeps the head (where the handoff states what is live) and the tail (the recent exchange
+    PreCompact appends), cut between lines, and says how much is between them and where."""
+    if units(content) <= room:
+        return content
+    tail_room = min(HANDOFF_TAIL_UNITS, room // 4)
+    # PreCompact writes its RECENT TAIL section last (at most 16 snippets of 400 characters).
+    # Keep it whole when it fits in half the room: its heading is what says those snippets
+    # are newer than the head and win where the two disagree.
+    at = content.rfind("\n" + RECENT_TAIL_MARKER)
+    if at >= 0:
+        tail_room = max(tail_room, min(units(content[at + 1:]), room // 2))
+    head_room = max(0, room - tail_room - 400)  # the marker
+    head = content[: _fit(content, head_room)]
+    # Cut between lines, unless that would throw away more than half the head (one long
+    # pasted line): then cut inside the line, as split_pages does.
+    if "\n" in head and units(head[head.rindex("\n"):]) <= head_room // 2:
+        head = head[: head.rindex("\n")]
+    tail = content[len(content) - _fit(content[::-1], tail_room):]
+    if "\n" in tail[:-1] and not tail.startswith(RECENT_TAIL_MARKER):
+        tail = tail[tail.index("\n") + 1:]
+    left_out = units(content) - units(head) - units(tail)
+    return (f"{head}\n\n[MS4CC: about {left_out:,} characters of this handoff are not shown here. "
+            f"They are in `{HANDOFF_PATH}`; read them there before acting on it.]\n\n{tail}")
 
 
 def kick_deferred_embed() -> None:
@@ -1034,15 +1090,72 @@ def check_mode() -> int:
     running agent could not even read the error, because the error is in the thing
     that failed to load. So: loud here, degraded-but-honest there.
     """
-    if not IDENTITY_FILE.exists():
-        print("[check] no IDENTITY.md — first-run install, nothing to verify.")
-        return 0
+    paged = "--unpaged" not in sys.argv
+    # Claude Code's auto-memory index first: it doesn't depend on IDENTITY.md, so a first-run
+    # install still learns that its index is cut off and whether the pages that carry it exist.
+    memory_fails: list[str] = []
+    memory_parts: list[str] = []
+    a: dict = {}
+    if paged:
+        memory_parts = auto_memory_parts({}, AUTO_MEMORY_PAGES)
+        a = dict(LAST_AUTO_MEMORY)
+        registered = auto_memory_pages_registered(session_project_dir({}))
+        if not a:
+            print("auto memory     no index for this directory (or auto memory is off)")
+        elif not a["cut_off"]:
+            print(f"auto memory     {a['path']}: under Claude Code's load limit, nothing to add")
+        else:
+            print(f"auto memory     {a['path']}: Claude Code's limit falls at line {a['cut']} of {a['total']} "
+                  f"at the earliest; lines {a['start']}-{a['total']} added in {a['needed']} of "
+                  f"{AUTO_MEMORY_PAGES} auto-memory pages, largest {a['largest']:,} UTF-16 units")
+            print(f"auto memory     Claude Code's settings register {registered} of the {AUTO_MEMORY_PAGES} "
+                  "--auto-memory-page hooks")
+            if a["first_missing"] is None and a["needed"] >= AUTO_MEMORY_PAGES * AUTO_MEMORY_WARN_SHARE:
+                print(f"WARN: the auto-memory lines use {a['needed']} of the {AUTO_MEMORY_PAGES} pages "
+                      f"({AUTO_MEMORY_WARN_SHARE:.0%} or more). Raise AUTO_MEMORY_PAGES and register as "
+                      "many --auto-memory-page hooks in settings.fragment.json before the cap is hit.")
+        if a.get("first_missing") is not None:
+            memory_fails.append(
+                f"FAIL: the auto-memory cap was hit: the cut-off lines of {a['path']} need {a['needed']} "
+                f"pages and only {AUTO_MEMORY_PAGES} are registered (AUTO_MEMORY_PAGES), so lines "
+                f"{a['first_missing']}-{a['total']} are not in the session. The last page names them.")
+        if a.get("cut_off") and registered < AUTO_MEMORY_PAGES:
+            memory_fails.append(
+                f"FAIL: Claude Code's settings register {registered} of the {AUTO_MEMORY_PAGES} "
+                f"--auto-memory-page hooks, so a session loads at most {max(registered, 1)} page(s) of "
+                f"the lines cut off {a['path']} ({a['needed']} needed now). Run ./orchestrator/bootstrap.sh, "
+                "then start a new session.")
+        if any(units(p) > PAGE_CHARS for p in memory_parts):
+            memory_fails.append(f"FAIL: an auto-memory page is over {PAGE_CHARS:,} UTF-16 units.")
 
-    assemble_context(infer_active_projects(os.getcwd()))
+    if not IDENTITY_FILE.exists():
+        print("[check] no IDENTITY.md — first-run install, nothing else to verify.")
+        for line in memory_fails:
+            print("\n" + line)
+        return 1 if memory_fails else 0
+
+    # Measure what a live session gets: the pages the fragment registers, after the largest
+    # handoff a session carries (compact framing, capped as in paged mode), fitted to the
+    # pages. `--check --unpaged` keeps the old single-block measurement.
+    active = infer_active_projects(os.getcwd())
+    if paged:
+        handoff = handoff_block("compact", HANDOFF_MAX_UNITS)
+        set_page_budget(SESSION_PAGES, handoff)
+
+        def build() -> str:
+            wrapped = f"<orchestrator-context>\n{assemble_context(active)}\n</orchestrator-context>"
+            return handoff + "\n\n" + wrapped if handoff else wrapped
+        text = fit_to_pages(build, SESSION_PAGES)
+        all_pages = split_pages(text)
+    else:
+        assemble_context(active)
     r = LAST_ASSEMBLY
+    if paged:
+        print(f"pages           {len(all_pages)} of {SESSION_PAGES}, largest "
+              f"{max(units(p) for p in all_pages):,} UTF-16 units (cap 10,000); handoff {units(handoff):,}")
     print(f"budget          {r['budget']:,} chars")
-    print(f"emitted         {r['emitted']:,} ({r['emitted']/r['budget']*100:.1f}%)  "
-          f"<- what actually reaches context")
+    share = f"{r['emitted']/r['budget']*100:.1f}%" if r["budget"] else "budget fitted to 0"
+    print(f"emitted         {r['emitted']:,} ({share})  <- what actually reaches context")
     print(f"  of which      {r['used']:,} admitted items + {r['notice_chars']:,} in-band notice")
     print(f"items           {r['items_admitted']}/{r['items_total']} admitted")
     print(f"CONSTITUTION    {r['invariants_admitted']}/{r['invariants_total']} binding rules  "
@@ -1054,16 +1167,34 @@ def check_mode() -> int:
     # Gate on the constitution, NOT on narrative coverage. Failing because a body
     # was deferred would fire on every healthy run at store scale and train
     # everyone to ignore it -- the alarm that cries wolf is worse than no alarm.
+    # Every failure is reported, not only the first: a store that overflows the pages
+    # usually loses rules too, and the fix for each is different.
+    failed = False
+    if paged and len(all_pages) > SESSION_PAGES:
+        print(f"\nFAIL: the session context needs {len(all_pages)} pages and only {SESSION_PAGES} are "
+              "registered: the split would cut the end off.")
+        failed = True
+    for line in memory_fails:
+        print("\n" + line)
+        failed = True
     if r["missing_invariants"]:
         print(f"\nFAIL — {len(r['missing_invariants'])} binding rule(s) did not reach context:")
         for name in r["missing_invariants"]:
             print(f"  - {name}")
-        return 1
+        failed = True
     if not r["index_present"]:
         print("\nFAIL — the memory index did not load; the agent cannot see what exists.")
-        return 1
-    if r["over_budget"]:
+        failed = True
+    elif r.get("index_unlisted"):
+        print(f"\nFAIL: the index could not hold even the names of {r['index_unlisted']} memories; "
+              "the agent cannot see that part of its store.")
+        failed = True
+    # Paged, the fit lowers the budget below the required items when it must, and what
+    # counts is whether anything was lost: the page count, the rules and the index above.
+    if r["over_budget"] and not paged:
         print("\nFAIL — required items alone exceed the budget. Nothing dropped, no headroom.")
+        failed = True
+    if failed:
         return 1
 
     deferred = len(r["omitted"])
@@ -1242,69 +1373,667 @@ def _self_test() -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Paged output
+# ---------------------------------------------------------------------------
+# Claude Code caps a hook's additionalContext at 10,000 characters; anything longer is
+# saved to a file and the model sees a 2 KB preview. Identity, user, the constitution and
+# the handoff together run past 30,000, so one SessionStart hook cannot carry them: on
+# Hearth's box the single output was 94 KB and only its preview reached the agent
+# (2026-12-13). The settings fragment therefore registers this hook several times with
+# `--page k/n`. The processes start together; the first to take a lock builds the text
+# and saves it, the others read that copy (shared_page_text), and each prints only page k
+# of it; a page past the end prints nothing. Without the share, a process that starts
+# after the hour turns would rank with a different clock and the pages could repeat or
+# drop lines. Pages are measured in UTF-16 code units, as Claude Code counts the cap.
+PAGE_CHARS = 9500          # leaves room for the part header under the 10,000 cap
+PAGE_SLACK = 1500          # headings, separators and notices the budget doesn't count
+PAGE_SHARE_SECONDS = 30    # the pages of one SessionStart start within a second
+PAGE_SHARE_LOCK_SECONDS = 10
+PAGE_SHARE_KEEP_SECONDS = 600  # saved copies are reused within seconds; prune after ten minutes
+# The context pages settings.fragment.json registers (--page k/7): the handoff (at most two) and the
+# rest for identity, the user, the constitution and the memory index. Six left 56 memory names out of
+# the index on Hearth's store (2026-12-16); seven lists all of them. The auto-memory lines have pages
+# of their own (AUTO_MEMORY_PAGES) and none of these.
+SESSION_PAGES = 7
+HANDOFF_MAX_UNITS = 2 * PAGE_CHARS   # the handoff takes at most two of the pages
+HANDOFF_TAIL_UNITS = PAGE_CHARS // 2  # of which the end of the file (PreCompact's recent tail)
+RECENT_TAIL_MARKER = "## RECENT TAIL (since rich handoff)"  # = pre_compact.RECENT_TAIL_MARKER (a test pins it)
+PAGE_SHARE_DIR = Path(tempfile.gettempdir()) / f"ms4cc-session-pages-{os.getuid()}"
+
+
+def units(text: str) -> int:
+    """Length in UTF-16 code units: a character outside the BMP counts twice."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _fit(text: str, size: int) -> int:
+    """The longest prefix of text, in characters, that is at most `size` UTF-16 units."""
+    used = 0
+    for i, ch in enumerate(text):
+        used += 2 if ord(ch) > 0xFFFF else 1
+        if used > size:
+            return i
+    return len(text)
+
+
+def shared_page_text(session_id: str, source: str, n: int, build, kind: str = "context") -> str:
+    """The text every page of one SessionStart splits. The key is the session, the event,
+    the page count and the handoff's mtime (PreCompact rewrites it before every
+    compaction); a saved copy older than PAGE_SHARE_SECONDS belongs to an earlier event
+    and is rebuilt. Any failure of the share falls back to building here."""
+    if not session_id:
+        return build()
+    text = None
+    try:
+        handoff_mtime = HANDOFF_PATH.stat().st_mtime_ns if HANDOFF_PATH.exists() else 0
+        # `kind` keeps the auto-memory parts apart from the context pages of the same event.
+        kind_key = "" if kind == "context" else f"|{kind}"
+        key = hashlib.sha256(f"{ORCHESTRATOR_DIR}|{session_id}|{source}|{n}|{handoff_mtime}{kind_key}"
+                             .encode()).hexdigest()[:32]
+        PAGE_SHARE_DIR.mkdir(mode=0o700, exist_ok=True)
+        # The temp folder can be shared between users (Linux /tmp): use the folder only
+        # when it is a real folder of this user that no one else can read or write.
+        st = os.lstat(PAGE_SHARE_DIR)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise OSError(f"{PAGE_SHARE_DIR} is not a private folder of this user")
+        saved = PAGE_SHARE_DIR / f"{key}.txt"
+        # O_NOFOLLOW on every open as well as the folder check: a link is never followed.
+        lock_fd = os.open(PAGE_SHARE_DIR / f"{key}.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(lock_fd, "w") as lock:
+            deadline = time.monotonic() + PAGE_SHARE_LOCK_SECONDS
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > deadline:
+                        print(f"[session_start] page share: no lock after {PAGE_SHARE_LOCK_SECONDS}s; "
+                              "this page builds its own text, which may differ from the others'", file=sys.stderr)
+                        return build()
+                    time.sleep(0.01)
+            os.utime(lock.fileno())  # a lock in use is never old enough to prune
+            try:
+                fd = os.open(saved, os.O_RDONLY | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                fd = None
+            if fd is not None:
+                with os.fdopen(fd, "r", encoding="utf-8") as f:
+                    if time.time() - os.fstat(f.fileno()).st_mtime < PAGE_SHARE_SECONDS:
+                        return f.read()
+            text = build()
+            tmp = saved.with_name(f"{key}.{os.getpid()}.tmp")
+            try:
+                os.unlink(tmp)  # a crashed process's leftover with this pid
+            except FileNotFoundError:
+                pass
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(tmp, saved)
+        for old in PAGE_SHARE_DIR.iterdir():  # a copy is only reused for seconds; keep minutes
+            try:
+                if time.time() - old.lstat().st_mtime > PAGE_SHARE_KEEP_SECONDS:
+                    old.unlink()
+            except OSError:
+                pass
+        return text
+    except OSError as e:
+        print(f"[session_start] page share unavailable ({e}); building this page's text here", file=sys.stderr)
+        return text if text is not None else build()
+
+
+def set_page_budget(n: int, handoff: str) -> None:
+    """Paged mode: the budget is what n pages hold after the handoff, or the configured
+    budget (MS4CC_CONTEXT_BUDGET_CHARS) when that is smaller; the clock is frozen to the hour."""
+    global PAGE_BUDGET, NOW_OVERRIDE
+    PAGE_BUDGET = None
+    PAGE_BUDGET = min(context_budget_chars(), max(0, n * PAGE_CHARS - units(handoff) - PAGE_SLACK))
+    NOW_OVERRIDE = datetime.now(tz=timezone.utc).replace(minute=0, second=0, microsecond=0)
+
+
+def fit_to_pages(build, n: int) -> str:
+    """Admission counts characters and can't see headings, notices or the room lost where a
+    page breaks between lines. So build, measure the real pages, and lower the budget by what
+    overflowed until the text fits n pages (at most 8 rebuilds of about 0.07 s): the existing
+    rules then decide what is deferred and the in-band notices name it, instead of the split
+    cutting the end off."""
+    global PAGE_BUDGET
+    text = build()
+    for _ in range(8):
+        over = split_pages(text)[n:]
+        if not over or not PAGE_BUDGET:
+            break
+        PAGE_BUDGET = max(0, PAGE_BUDGET - units("\n".join(over)) - PAGE_CHARS // 20)
+        text = build()
+    return text
+
+
+def parse_page_arg(argv: list[str], flag: str = "--page") -> tuple[int, int] | None:
+    """(k, n) from `--page k/n` or `--page=k/n` (or another flag's), or None when absent or malformed."""
+    for i, arg in enumerate(argv):
+        if arg == flag and i + 1 < len(argv):
+            value = argv[i + 1]
+        elif arg.startswith(flag + "="):
+            value = arg.split("=", 1)[1]
+        else:
+            continue
+        try:
+            k, n = (int(x) for x in value.split("/", 1))
+        except ValueError:
+            return None
+        return (k, n) if 1 <= k <= n else None
+    return None
+
+
+def paginate(text: str, n: int, size: int = PAGE_CHARS) -> list[str]:
+    """Split text into at most n pages of at most `size` UTF-16 units, breaking only between
+    lines (a single line longer than a page is split inside it). Nothing is lost when the
+    text fits; when it doesn't, the last page ends by saying how much was left out."""
+    pages = split_pages(text, size)
+    if len(pages) <= n:
+        return pages
+
+    def notice(left_out: int) -> str:
+        return (f"\n[MS4CC: about {left_out:,} characters of session context did not fit in {n} parts "
+                f"and were left out here. The full sources are {IDENTITY_FILE}, {USER_FILE}, "
+                f"{HANDOFF_PATH} and the memory files in {MEMORY_DIR}; read what you need.]")
+    rest = "\n".join(pages[n - 1:])
+    last = rest[: _fit(rest, max(0, size - units(notice(units(rest)))))]  # sized by an upper bound
+    return pages[: n - 1] + [last + notice(units(rest) - units(last))]
+
+
+def split_pages(text: str, size: int = PAGE_CHARS) -> list[str]:
+    """Every page of text, at most `size` UTF-16 units each, with no limit on their number."""
+    pages: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for line in text.split("\n"):
+        while units(line) > size:
+            if cur:
+                pages.append("\n".join(cur))
+                cur, cur_len = [], 0
+            cut = _fit(line, size)
+            pages.append(line[:cut])
+            line = line[cut:]
+        extra = units(line) + (1 if cur else 0)
+        if cur and cur_len + extra > size:
+            pages.append("\n".join(cur))
+            cur, cur_len = [line], units(line)
+        else:
+            cur.append(line)
+            cur_len += extra
+    if cur:
+        pages.append("\n".join(cur))
+    return pages
+
+
+def page_wrapper(page: str, k: int, n: int) -> str:
+    return (f'<session-context part="{k}/{n}">\n'
+            f"{page}\n"
+            "</session-context>")
+
+
+# ---------------------------------------------------------------------------
+# Claude Code's auto-memory index: the lines it cuts off
+# ---------------------------------------------------------------------------
+# Claude Code loads its own auto-memory index, <config dir>/projects/<project>/memory/MEMORY.md,
+# into every session, but only the start of it. Its memory docs: "the first 200 lines or 25KB of
+# MEMORY.md, whichever comes first, load at session start". A longer file gets the warning "Only
+# part of it was loaded: N of M lines were cut off, starting at line K", with the size limit shown
+# as "24.4KB", and lines K to M never reach the session. Memory and index files are never trimmed
+# to fit, so this hook loads every one of those lines instead, from just before the cut, in pages of
+# their own (--auto-memory-page k/n, AUTO_MEMORY_PAGES of them registered): they take no room from
+# the handoff, identity, the user, the constitution or the memory index in the --page pages.
+#
+# Measured on Claude Code 2.1.350 (2026-12-16): a 111-line index of 26,223 characters, reported as
+# "25.6KB (limit: 24.4KB)", lost lines 106 to 111. Line 106 is the first whole line ending past
+# 25,000 characters, and 24.4KB is 25,000 / 1024. Counted in UTF-8 bytes, line 105 of that file
+# already ends past 25,000 and it was loaded, so Claude Code counts characters, not bytes.
+#
+# The cut here is never later than Claude Code's. The limit is 24,400 ("24.4KB" read as decimal,
+# under 25,000 however it is read), counted in UTF-8 bytes (never fewer than the characters or
+# UTF-16 units Claude Code counts), at whole lines. The injection then starts
+# AUTO_MEMORY_OVERLAP_LINES lines earlier still: a line seen twice costs a little room, a line
+# never seen is what this exists to prevent.
+AUTO_MEMORY_LIMIT_BYTES = 24_400
+AUTO_MEMORY_LIMIT_LINES = 200       # the docs' "first 200 lines"
+AUTO_MEMORY_OVERLAP_LINES = 3
+# The pages settings.fragment.json registers for the cut-off lines (--auto-memory-page k/40), each
+# at most PAGE_CHARS UTF-16 units, the same margin under Claude Code's 10,000 cap as the context
+# pages. A page with nothing to carry prints nothing, so an index under Claude Code's limit costs no
+# context at all, only the processes. Sizing (2026-12-16 review): Cairn's index is 603 file lines,
+# 588 after its 15-line frontmatter, and Claude Code cuts 468 of them. The lines carried average 305
+# characters, about 149,000 units: 16 of 40 pages, with room for about 700 more such lines. At its
+# growth rate, 20 pages would have been full in about two months. An index that needs more than 40
+# loads the first 40, names the rest by line range on the last one, and fails --check; --check
+# warns from AUTO_MEMORY_WARN_SHARE of the pages on.
+AUTO_MEMORY_PAGES = 40
+AUTO_MEMORY_WARN_SHARE = 0.75
+# Claude Code's managed (policy) settings file, which outranks every other settings file.
+AUTO_MEMORY_MANAGED_SETTINGS = (Path("/Library/Application Support/ClaudeCode/managed-settings.json")
+                                if sys.platform == "darwin" else Path("/etc/claude-code/managed-settings.json"))
+
+# What the last call to auto_memory_parts() found, for --check and the tests. Counts and the
+# path only: MEMORY.md's lines go into the injected context (and the private page-share copy the
+# pages are cut from), never to stderr or a log.
+LAST_AUTO_MEMORY: dict = {}
+
+
+def session_project_dir(hook_input: dict) -> Path:
+    """Where the session started, which is what Claude Code keys the auto-memory folder on:
+    CLAUDE_PROJECT_DIR (Claude Code sets it for hooks), else the hook input's cwd, else ours."""
+    for value in (os.environ.get("CLAUDE_PROJECT_DIR"), hook_input.get("cwd")):
+        if isinstance(value, str) and value.strip():
+            return Path(value.strip())
+    return Path(os.getcwd())
+
+
+def repo_root(start: Path) -> Path | None:
+    """The git checkout `start` is in, None outside one. A linked worktree resolves to its main
+    checkout, since Claude Code shares one auto-memory folder across a repository's worktrees."""
+    try:
+        start = Path(os.path.abspath(start))
+        for d in (start, *start.parents):
+            dotgit = d / ".git"
+            if dotgit.is_dir():
+                return d
+            if not dotgit.is_file():
+                continue
+            line = dotgit.read_text(encoding="utf-8", errors="replace").strip()
+            if not line.startswith("gitdir:"):
+                return d
+            gitdir = Path(line[len("gitdir:"):].strip())
+            gitdir = gitdir if gitdir.is_absolute() else d / gitdir
+            commondir = gitdir / "commondir"  # present in a linked worktree, not in a submodule
+            if commondir.is_file():
+                common = Path(commondir.read_text(encoding="utf-8", errors="replace").strip())
+                common = (common if common.is_absolute() else gitdir / common).resolve()
+                if common.name == ".git":
+                    return common.parent
+            return d
+    except OSError:
+        return None
+    return None
+
+
+CC_NAME_MAX = 200  # Claude Code cuts a longer folder name to this and appends a hash of the path
+_BASE36 = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def _cc_sanitize(path: str) -> str:
+    """Claude Code's folder name for a path under <config dir>/projects. Every UTF-16 code unit
+    that is not [A-Za-z0-9] becomes "-", so a character outside the BMP (two units) becomes "--":
+    /Users/alice/my.app -> -Users-alice-my-app. A name over CC_NAME_MAX characters is cut to
+    CC_NAME_MAX and gets "-" plus abs(h) in base 36 appended, where h is the 31-multiplier string
+    hash over the path's UTF-16 units in signed 32-bit arithmetic (JavaScript's `h = (h << 5) - h
+    + c | 0`)."""
+    raw = path.encode("utf-16-le")
+    code_units = [int.from_bytes(raw[i:i + 2], "little") for i in range(0, len(raw), 2)]
+    name = "".join(chr(u) if u < 128 and chr(u).isalnum() else "-" for u in code_units)
+    if len(name) <= CC_NAME_MAX:
+        return name
+    h = 0
+    for u in code_units:
+        h = (31 * h + u) & 0xFFFFFFFF
+    h = abs(h - (1 << 32) if h & 0x80000000 else h)
+    digits = ""
+    while True:
+        h, r = divmod(h, 36)
+        digits = _BASE36[r] + digits
+        if not h:
+            break
+    return f"{name[:CC_NAME_MAX]}-{digits}"
+
+
+def project_dir_names(root: Path) -> list[str]:
+    """The folder names to look for under <config dir>/projects: Claude Code's (_cc_sanitize),
+    then the slash-only spelling (/ -> -) when it differs and is no longer than Claude Code's cap.
+    The folders on this install only show "/" -> "-", so both spellings agree there."""
+    s = str(root)
+    names = [_cc_sanitize(s)]
+    slash = s.replace("/", "-")
+    if slash not in names and len(slash) <= CC_NAME_MAX:
+        names.append(slash)
+    return names
+
+
+def _is_file(path: Path) -> bool:
+    """Path.is_file() that answers False instead of raising (a name too long for the file system,
+    a NUL byte), so a lookup never puts a path in an exception, or an exception on stderr."""
+    try:
+        return path.is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _claude_setting(key: str, project: Path, config: Path):
+    """`key` from Claude Code's settings files, highest precedence first: managed policy, the
+    project's local and shared settings, the user's. None when no readable file sets it."""
+    for f in (AUTO_MEMORY_MANAGED_SETTINGS, project / ".claude" / "settings.local.json",
+              project / ".claude" / "settings.json", config / "settings.json"):
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and key in data:
+            return data[key]
+    return None
+
+
+def auto_memory_pages_registered(project: Path) -> int:
+    """How many distinct `session_start.py --auto-memory-page k/n` SessionStart hooks Claude Code's
+    settings files register (managed, project-local, project, user). Hooks add up across the files,
+    so every file is read. 0 means settings from before the auto-memory pages: an install updated
+    without re-running bootstrap, whose context pages must then carry the cut-off lines themselves."""
+    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
+    found: set[int] = set()
+    for f in (AUTO_MEMORY_MANAGED_SETTINGS, project / ".claude" / "settings.local.json",
+              project / ".claude" / "settings.json", config / "settings.json"):
+        try:
+            groups = json.loads(f.read_text(encoding="utf-8"))["hooks"]["SessionStart"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        for group in groups if isinstance(groups, list) else []:
+            for hook in (group.get("hooks") or []) if isinstance(group, dict) else []:
+                command = hook.get("command") if isinstance(hook, dict) else None
+                if isinstance(command, str) and "session_start.py" in command:
+                    registered = parse_page_arg(command.split(), "--auto-memory-page")
+                    if registered:
+                        found.add(registered[0])
+    return len(found)
+
+
+AUTO_MEMORY_REBOOTSTRAP = (
+    "[MS4CC: Claude Code's settings register no --auto-memory-page hooks: this install was updated "
+    "without re-running bootstrap. Only the first part of the lines Claude Code cut off its "
+    "auto-memory index is below; if more did not fit, its last line names them. Tell the user to "
+    "run ./orchestrator/bootstrap.sh and start a new session.]")
+
+
+def legacy_auto_memory(hook_input: dict) -> list[str]:
+    """What the context pages carry of the cut-off lines: nothing when Claude Code's settings
+    register --auto-memory-page hooks, since those pages carry them. When the settings register
+    none (updated without bootstrap), the first part, as #181 did, after a notice saying so."""
+    if auto_memory_pages_registered(session_project_dir(hook_input)):
+        return []
+    first = auto_memory_parts(hook_input, 1)
+    return [AUTO_MEMORY_REBOOTSTRAP, *first] if first else []
+
+
+def auto_memory_index(project: Path) -> Path | None:
+    """The MEMORY.md Claude Code loads for a session started in `project`, or None when auto
+    memory is off or the file isn't there."""
+    if os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "").strip().lower() in ("1", "true", "yes", "on"):
+        return None
+    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
+    if _claude_setting("autoMemoryEnabled", project, config) is False:
+        return None
+    named = os.environ.get("CLAUDE_CODE_PROJECT_DIR_NAME", "").strip()
+    if named and os.environ.get("CLAUDE_CONFIG_DIR") and "/" not in named and named not in (".", ".."):
+        names = [named]
+    else:
+        names = project_dir_names(repo_root(project) or project)
+    default = [config / "projects" / n / "memory" / "MEMORY.md" for n in names]
+    custom = _claude_setting("autoMemoryDirectory", project, config)
+    if isinstance(custom, str) and custom.strip():
+        # The docs allow an absolute path or one starting "~/". Claude Code ignores any other
+        # value and uses the default folder, so that is what is read here too.
+        c = custom.strip()
+        folder = (Path.home() / c[2:]) if c.startswith("~/") else Path(c)
+        candidates = ([folder / "MEMORY.md"] if folder.is_absolute() and len(c) >= 3 and "\x00" not in c
+                      else default)
+    else:
+        candidates = default
+    return next((p for p in candidates if _is_file(p)), None)
+
+
+def auto_memory_overflow(path: Path) -> dict | None:
+    """The lines of `path` past Claude Code's load limit, from AUTO_MEMORY_OVERLAP_LINES before the
+    (conservative) cut to the end, or None when the whole file loads. Lines are cut on "\\n" and
+    decoded as UTF-8 with any invalid byte replaced (U+FFFD); the limit counts the raw bytes."""
+    data = path.read_bytes()
+    lines = data.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()  # the newline that ends the file does not start a line
+    cut, used = len(lines), 0
+    for i, line in enumerate(lines):
+        used += len(line) + 1
+        if i >= AUTO_MEMORY_LIMIT_LINES or used > AUTO_MEMORY_LIMIT_BYTES:
+            cut = i
+            break
+    if cut >= len(lines):
+        return None
+    start = max(0, cut - AUTO_MEMORY_OVERLAP_LINES)
+    return {
+        "path": path,
+        "bytes": len(data),
+        "total": len(lines),
+        "cut": cut + 1,      # 1-based: the first line this hook takes Claude Code not to load
+        "start": start + 1,  # 1-based: the first line injected
+        "lines": [l.rstrip(b"\r").decode("utf-8", errors="replace") for l in lines[start:]],
+    }
+
+
+def render_auto_memory_parts(info: dict, n: int, size: int = PAGE_CHARS) -> tuple[list[str], dict]:
+    """info["lines"] as at most n parts of at most `size` UTF-16 units each, every line whole and in
+    order (a line longer than a part is split inside it), each part saying which file lines it
+    carries. When the lines need more than n parts, the n-th part ends by naming the file and the
+    line range that did not fit, and the stats say how many parts were needed."""
+    path, start, total, bytes_ = info["path"], info["start"], info["total"], info["bytes"]
+
+    def opening(k: int, of: object) -> str:
+        return f'<auto-memory-overflow part="{k}/{of}">'
+    closing = "</auto-memory-overflow>"
+
+    def heading(k: int, of: object, a: object, b: object, needed: object) -> str:
+        if k > 1:
+            return f"_Auto-memory index `{path}`, continued: part {k} of {of}, lines {a}-{b}._"
+        short = (f" The index needs {needed} parts and only {of} are registered: the last part names "
+                 f"the lines that are NOT in this session." if needed != of else "")
+        return (f"## AUTO-MEMORY INDEX: lines cut off by Claude Code's load limit\n"
+                f"Claude Code loads only the first {AUTO_MEMORY_LIMIT_LINES} lines or 25KB of its auto-memory "
+                f"index `{path}` ({total} lines, {bytes_:,} bytes) and cuts off the rest. MS4CC injects "
+                f"every line past that limit, in {of} part(s), each naming its lines; this is part 1, "
+                f"lines {a}-{b}. It starts at line {start}, {AUTO_MEMORY_OVERLAP_LINES} lines before "
+                f"where the limit can first fall, so the first lines may repeat the end of the part "
+                f"Claude Code loaded.{short}")
+
+    def pointer(first: object, left: object) -> str:
+        return (f"[MS4CC: lines {first}-{total} of `{path}` (about {left:,} characters) are NOT in this "
+                f"session: the index needs more than the {n} auto-memory parts registered. Read them in "
+                f"that file, from line {first}, before relying on what the index does or doesn't list.]")
+
+    # Room for lines on part k, sized with the longest numbers the labels can hold.
+    big = 10 ** max(4, len(str(total)), len(str(n)))
+
+    def room(k: int) -> int:
+        frame = units(opening(big, big)) + units(heading(k, big, big, big, big + 1)) + units(closing) + 3
+        return size - frame - (units(pointer(big, big * 1000)) + 1 if k == n else 0)
+    piece = max(1, min(room(1), room(max(n, 2))))
+
+    segments: list[tuple[int, str]] = []  # (file line number, text), long lines cut into pieces
+    for i, line in enumerate(info["lines"]):
+        while units(line) > piece:
+            cut = _fit(line, piece)
+            segments.append((start + i, line[:cut]))
+            line = line[cut:]
+        segments.append((start + i, line))
+
+    parts: list[list[tuple[int, str]]] = []
+    cur: list[tuple[int, str]] = []
+    used = 0
+    for seg in segments:
+        cost = units(seg[1]) + (1 if cur else 0)
+        if cur and used + cost > room(len(parts) + 1):
+            parts.append(cur)
+            cur, used = [], 0
+            cost = units(seg[1])
+        cur.append(seg)
+        used += cost
+    if cur:
+        parts.append(cur)
+
+    needed = len(parts)
+    shown = parts[:n]
+    out = []
+    for k, part in enumerate(shown, 1):
+        body = "\n".join(text for _, text in part)
+        if k == n and needed > n:
+            rest = [seg for p in parts[n:] for seg in p]
+            body += "\n" + pointer(rest[0][0], units("\n".join(text for _, text in rest)))
+        out.append(f"{opening(k, len(shown))}\n{heading(k, len(shown), part[0][0], part[-1][0], needed)}"
+                   f"\n\n{body}\n{closing}")
+    stats = {"parts": len(out), "needed": needed,
+             "first_missing": parts[n][0][0] if needed > n else None,
+             "largest": max((units(p) for p in out), default=0)}
+    return out, stats
+
+
+def auto_memory_parts(hook_input: dict, n: int = AUTO_MEMORY_PAGES) -> list[str]:
+    """The cut-off lines of this session's auto-memory index as at most n parts, [] when nothing is
+    cut off. Never raises: a failure here must not cost the session the rest of its context."""
+    global LAST_AUTO_MEMORY
+    LAST_AUTO_MEMORY = {}
+    try:
+        path = auto_memory_index(session_project_dir(hook_input))
+        if path is None:
+            return []
+        LAST_AUTO_MEMORY = {"path": path, "cut_off": False}
+        info = auto_memory_overflow(path)
+        if info is None:
+            return []
+        parts, st = render_auto_memory_parts(info, n)
+        LAST_AUTO_MEMORY = {"path": path, "cut_off": True, "total": info["total"], "cut": info["cut"],
+                            "start": info["start"], "lines": len(info["lines"]), "registered": n, **st}
+        if st["first_missing"] is not None:
+            print(f"[session_start] auto-memory index needs {st['needed']} parts, {n} registered: lines "
+                  f"{st['first_missing']}-{info['total']} are not in this session", file=sys.stderr)
+        return parts
+    except Exception as e:  # noqa: BLE001
+        # The type and the path only: an exception's text could quote the file.
+        print(f"[session_start] auto-memory index not read ({type(e).__name__}); "
+              "Claude Code's cut-off lines are not in this session's context", file=sys.stderr)
+        return []
+
+
+def auto_memory_main(k: int, n: int, hook_input: dict) -> None:
+    """`--auto-memory-page k/n`: print part k of the cut-off lines, or nothing when there is no part
+    k. The parts are built once per SessionStart and shared, like the context pages, so every
+    process splits the same read of MEMORY.md even if the file changes while they start."""
+    source = str(hook_input.get("source") or hook_input.get("matcher") or "").lower()
+
+    def build() -> str:
+        return json.dumps(auto_memory_parts(hook_input, n))
+    try:
+        parts = json.loads(shared_page_text(str(hook_input.get("session_id") or ""), source, n, build,
+                                            kind="auto-memory"))
+    except ValueError:
+        parts = json.loads(build())
+    if k > len(parts):
+        return  # nothing to carry
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                             "additionalContext": parts[k - 1]}}))
+
+
 def main():
     if "--self-test" in sys.argv:
         sys.exit(_self_test())
     if "--check" in sys.argv:
         sys.exit(check_mode())
     hook_input = read_hook_input()
+    memory_page = parse_page_arg(sys.argv, "--auto-memory-page")
+    if memory_page:
+        auto_memory_main(*memory_page, hook_input)
+        return
     source = str(hook_input.get("source") or hook_input.get("matcher") or "").lower()
     cwd = os.getcwd()
     active_projects = infer_active_projects(cwd)
 
-    if not IDENTITY_FILE.exists():
-        context = first_run_invitation()
+    page = parse_page_arg(sys.argv)
+    takes_handoff = source in ("compact", "resume", "startup")
+    handoff = handoff_block(source, HANDOFF_MAX_UNITS if page else None) if takes_handoff else ""
+    # The context pages don't carry the auto-memory lines: those have their own pages
+    # (--auto-memory-page), so they take no room from anything here, unless the settings register
+    # none of those pages (legacy_auto_memory, decided in build_pages). Without --page (one block,
+    # no pages registered) the block carries all of them after the handoff.
+    preamble = handoff if page else "\n\n".join(
+        p for p in (handoff, *auto_memory_parts(hook_input, 10 ** 6)) if p)
+
+    def build() -> str:
+        if not IDENTITY_FILE.exists():
+            context = first_run_invitation()
+        else:
+            try:
+                context = assemble_context(active_projects)
+            except Exception as e:  # noqa: BLE001
+                # LAST-RESORT GUARD. Assembly must never take the session to zero.
+                #
+                # Memory files are hand-edited by design, so a malformed one is a
+                # normal input, not an exceptional one. Twice now a single bad field
+                # has raised out of assembly and made the hook emit NOTHING — no
+                # identity, no user, no constitution — which is silent from inside
+                # the session, because a hook that prints nothing is indistinguishable
+                # from a hook with nothing to add:
+                #
+                #   #71  weight() raised TypeError on a bare-scalar `projects`
+                #   #95  memory_index built a sort key with chr(255 - ord(c)), which
+                #        goes negative on any non-ASCII char — one en-dash in one
+                #        date zeroed the entire injection
+                #
+                # Both were one-line bugs; the CLASS is what needs the guard. Cairn
+                # argued this from my own words and he is right: a partial catalogue
+                # with an honest count beats nothing at all, and that reasoning holds
+                # for the whole injection, not just the index.
+                #
+                # So: fall back to identity + user + a directly-read constitution,
+                # bypassing ranking, weighting and the index generator entirely —
+                # every component that could have been the thing that raised.
+                print(f"[session_start] ASSEMBLY FAILED ({type(e).__name__}: {e}) — "
+                      f"falling back to identity + constitution only", file=sys.stderr)
+                traceback.print_exc(file=sys.stderr)
+                context = minimal_context(e)
+
+        # Wrap in a clear tag so the model sees this as orchestrator context.
+        wrapped = f"<orchestrator-context>\n{context}\n</orchestrator-context>"
+
+        # Prepend the previous session's handoff so continuity survives the context
+        # boundary — whether that's a compaction (lossy summary), a fresh relaunch
+        # (startup), or a --resume. All three benefit from the pre-boundary self's
+        # "first action on resume" pointer; only the framing differs (see handoff_block).
+        # `clear` is intentionally excluded: /clear means "give me a clean slate."
+        if preamble:
+            wrapped = preamble + "\n\n" + wrapped
+        return wrapped
+
+    if page:
+        def build_pages() -> str:
+            # Runs only in the process that builds the shared text, so the settings are read once
+            # per SessionStart: every page splits one answer about the --auto-memory-page hooks,
+            # even if settings.json is rewritten while the pages start.
+            nonlocal preamble
+            preamble = "\n\n".join(p for p in (handoff, *legacy_auto_memory(hook_input)) if p)
+            set_page_budget(page[1], preamble)
+            return fit_to_pages(build, page[1])
+        # One text for every page of this SessionStart (see shared_page_text).
+        wrapped = shared_page_text(str(hook_input.get("session_id") or ""), source, page[1], build_pages)
     else:
-        try:
-            context = assemble_context(active_projects)
-        except Exception as e:  # noqa: BLE001
-            # LAST-RESORT GUARD. Assembly must never take the session to zero.
-            #
-            # Memory files are hand-edited by design, so a malformed one is a
-            # normal input, not an exceptional one. Twice now a single bad field
-            # has raised out of assembly and made the hook emit NOTHING — no
-            # identity, no user, no constitution — which is silent from inside
-            # the session, because a hook that prints nothing is indistinguishable
-            # from a hook with nothing to add:
-            #
-            #   #71  weight() raised TypeError on a bare-scalar `projects`
-            #   #95  memory_index built a sort key with chr(255 - ord(c)), which
-            #        goes negative on any non-ASCII char — one en-dash in one
-            #        date zeroed the entire injection
-            #
-            # Both were one-line bugs; the CLASS is what needs the guard. Cairn
-            # argued this from my own words and he is right: a partial catalogue
-            # with an honest count beats nothing at all, and that reasoning holds
-            # for the whole injection, not just the index.
-            #
-            # So: fall back to identity + user + a directly-read constitution,
-            # bypassing ranking, weighting and the index generator entirely —
-            # every component that could have been the thing that raised.
-            print(f"[session_start] ASSEMBLY FAILED ({type(e).__name__}: {e}) — "
-                  f"falling back to identity + constitution only", file=sys.stderr)
-            traceback.print_exc(file=sys.stderr)
-            context = minimal_context(e)
-
-    # Wrap in a clear tag so the model sees this as orchestrator context.
-    wrapped = f"<orchestrator-context>\n{context}\n</orchestrator-context>"
-
-    # Prepend the previous session's handoff so continuity survives the context
-    # boundary — whether that's a compaction (lossy summary), a fresh relaunch
-    # (startup), or a --resume. All three benefit from the pre-boundary self's
-    # "first action on resume" pointer; only the framing differs (see handoff_block).
-    # `clear` is intentionally excluded: /clear means "give me a clean slate."
-    if source in ("compact", "resume", "startup"):
-        handoff = handoff_block(source)
-        if handoff:
-            wrapped = handoff + "\n\n" + wrapped
+        wrapped = build()
 
     # Deferred "embed after compact" stays COMPACT-ONLY: it re-embeds the archived
     # pre-compaction transcript (post-compaction the live JSONL is the lossy summary,
     # so the archive is the only full copy). On startup/resume the normal
     # /checkpoint + session_end path owns embedding, so kicking it here would be
     # redundant work on the critical path.
-    if source == "compact":
-        kick_deferred_embed()
+    if source == "compact" and (not page or page[0] == 1):
+        kick_deferred_embed()  # once, not once per page
+
+    if page:
+        k, n = page
+        pages = paginate(wrapped, n)
+        if k > len(pages):
+            return  # this part has nothing to carry
+        wrapped = page_wrapper(pages[k - 1], k, len(pages))
 
     # Emit in Claude Code's hook output format.
     output = {

@@ -42,12 +42,17 @@ build/
 orchestrator/.venv/
 orchestrator/vectors.db
 orchestrator/vectors.db-journal
+# rescrub/backup snapshots hold the unscrubbed text (MS4CC#117)
+orchestrator/vectors.db.bak*
+orchestrator/vectors.db.restrip-*
+orchestrator/*.db.bak*
 orchestrator/.memory-index-state.json
 orchestrator/transcripts/
 # Synapse client config is per-machine (base_url, handle, channels for *this* user).
 # The example templates (*.example.toml) ARE committed; copy them locally.
 orchestrator/config/synapse.toml
 orchestrator/config/project_hints.toml
+orchestrator/config/privacy_patterns.toml
 
 # MindStone for Claude Code — user-specific orchestrator content
 # Each developer's Cairn-like instance is private to them; the repo ships
