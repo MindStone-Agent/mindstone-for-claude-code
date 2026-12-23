@@ -205,21 +205,23 @@ def vectorize_transcript(archived_path: Path) -> dict:
         print(f"[session_end] Vector stack unavailable ({e}); skipping vectorization.", file=sys.stderr)
         return result
 
-    store = VectorStore(DB_PATH)
-    store.init_schema()
     try:
         embedder = Embedder()
     except Exception as e:
         print(f"[session_end] Embedder not available ({e}); skipping vectorization.", file=sys.stderr)
         return result
 
-    idx = Indexer(store, embedder, verbose=False)
+    store = VectorStore(DB_PATH)
     try:
-        result["chunks"] = idx.index_transcript(archived_path)
+        store.init_schema()
+        # index_transcript returns 0 for a missing file, which reads as "nothing new".
+        if not archived_path.exists():
+            raise FileNotFoundError(f"archive is missing: {archived_path}")
+        result["chunks"] = Indexer(store, embedder, verbose=False).index_transcript(archived_path)
     except Exception as e:
         print(f"[session_end] Failed to index transcript: {e}", file=sys.stderr)
         result["chunks"] = 0
-        result["error"] = str(e)[:200]
+        result["error"] = (str(e) or type(e).__name__)[:200]
     finally:
         # Closing discards a transaction a failed upsert left open. Without it
         # this connection kept the write lock and the memory reindex that
@@ -243,12 +245,9 @@ VOLATILE_FM_KEYS = ("hits:", "last_applied:", "prevented:")
 STATE_PATH = ORCHESTRATOR_DIR / ".memory-index-state.json"
 
 
-def _memory_body_hash(path: Path) -> str | None:
+def _memory_body_hash(path: Path) -> str:
     """Hash the file with volatile frontmatter counter lines stripped."""
-    try:
-        text = path.read_text()
-    except Exception:
-        return None
+    text = path.read_text(encoding="utf-8")
     m = re.match(r"---\n(.*?)\n---\n(.*)", text, re.DOTALL)
     if m:
         fm = "\n".join(
@@ -275,7 +274,7 @@ def _save_index_state(state: dict) -> None:
         print(f"[session_end] Could not save memory-index state: {e}", file=sys.stderr)
 
 
-def reindex_changed_memory() -> tuple[int, int, int, int]:
+def reindex_changed_memory() -> tuple[int, int, int, int, list[str]]:
     """Re-index memory files whose CONTENT changed since their stored chunks.
 
     Change detection is a body hash that ignores the volatile frontmatter
@@ -286,12 +285,12 @@ def reindex_changed_memory() -> tuple[int, int, int, int]:
     rule, so files already considered indexed adopt their hash WITHOUT a
     one-time full re-embed.
 
-    Returns (files_reindexed, chunks_added, truncated, failed). truncated/
-    failed surface lossy embeds so an oversized memory file can't fail
-    silently.
+    Returns (files_reindexed, chunks_added, truncated, failed, errors).
+    truncated/failed surface lossy embeds so an oversized memory file can't
+    fail silently. errors has one line for each thing that was not indexed.
     """
     if not MEMORY_DIR.exists():
-        return 0, 0, 0, 0
+        return 0, 0, 0, 0, []
 
     try:
         from embedder import Embedder
@@ -299,16 +298,21 @@ def reindex_changed_memory() -> tuple[int, int, int, int]:
         from vectorstore import VectorStore
     except Exception as e:
         print(f"[session_end] Vector stack unavailable ({e}); skipping memory reindex.", file=sys.stderr)
-        return 0, 0, 0, 0
+        return 0, 0, 0, 0, [f"memory not indexed: {e}"]
 
+    errors: list[str] = []
     store = VectorStore(DB_PATH)
     try:
-        store.init_schema()
+        try:
+            store.init_schema()
+        except Exception as e:
+            print(f"[session_end] Could not open the vector store ({e}); skipping memory reindex.", file=sys.stderr)
+            return 0, 0, 0, 0, [f"memory not indexed: {e}"]
         try:
             embedder = Embedder()
         except Exception as e:
             print(f"[session_end] Embedder not available ({e}); skipping memory reindex.", file=sys.stderr)
-            return 0, 0, 0, 0
+            return 0, 0, 0, 0, [f"memory not indexed: {e}"]
 
         # Build {source_path: max(last_seen_at)} for memory chunks already in store.
         stored: dict[str, int] = {}
@@ -324,15 +328,17 @@ def reindex_changed_memory() -> tuple[int, int, int, int]:
             conn.close()
         except Exception as e:
             print(f"[session_end] Could not query vector store ({e}); skipping memory reindex.", file=sys.stderr)
-            return 0, 0, 0, 0
+            return 0, 0, 0, 0, [f"memory not indexed: {e}"]
 
         idx = Indexer(store, embedder, verbose=False)
         state = _load_index_state()
         files_reindexed = 0
         chunks_added = 0
         for p in sorted(MEMORY_DIR.glob("*.md")):
-            body_hash = _memory_body_hash(p)
-            if body_hash is None:
+            try:
+                body_hash = _memory_body_hash(p)
+            except Exception as e:
+                errors.append(f"{p.name}: could not be read ({(str(e) or type(e).__name__)[:200]})")
                 continue
             key = str(p)
             if state.get(key) == body_hash:
@@ -359,6 +365,7 @@ def reindex_changed_memory() -> tuple[int, int, int, int]:
                     chunks_added += n
             except Exception as e:
                 print(f"[session_end] Failed to re-index {p.name}: {e}", file=sys.stderr)
+                errors.append(f"{p.name}: {(str(e) or type(e).__name__)[:200]}")
 
         # Drop state entries for deleted memory files.
         live = {str(p) for p in MEMORY_DIR.glob("*.md")}
@@ -370,6 +377,7 @@ def reindex_changed_memory() -> tuple[int, int, int, int]:
             chunks_added,
             embedder.stats.get("truncated", 0),
             embedder.stats.get("failed", 0),
+            errors,
         )
     finally:
         # Close on every path, so a failed write can never keep the lock (2026-12-12).
@@ -583,6 +591,29 @@ def _bump_memory_hits(path: Path, today: str) -> bool:
         return False
 
 # ---------------------------------------------------------------------------
+# Verdict
+# ---------------------------------------------------------------------------
+
+def not_indexed(vec: dict, memory_failed: int, memory_errors: list[str]) -> list[str]:
+    """What a checkpoint had to index and didn't, one line each. Empty means OK.
+
+    Every failure belongs here. The verdict used to look only at whether the
+    transcript pass returned a count, and a failed pass returns 0, the same as
+    "nothing new", so it printed OK (#189). Truncated chunks are not a failure:
+    they are indexed and can be recalled, and the summary counts them.
+    """
+    problems = []
+    if vec["chunks"] < 0:
+        problems.append("VECTOR STACK UNAVAILABLE — embed did NOT run")
+    if vec["error"]:
+        problems.append(f"transcript not indexed: {vec['error']}")
+    if vec["failed"]:
+        problems.append(f"{vec['failed']} transcript chunk(s) failed to embed")
+    if memory_failed:
+        problems.append(f"{memory_failed} memory chunk(s) failed to embed")
+    return problems + memory_errors
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -646,11 +677,13 @@ def main():
         vec = vectorize_transcript(archived)
         n_chunks = vec["chunks"]
         # Re-index memory files added/edited since last vectorization (mtime check).
-        mem_files, mem_chunks, mem_trunc, mem_fail = reindex_changed_memory()
+        mem_files, mem_chunks, mem_trunc, mem_fail, mem_errors = reindex_changed_memory()
+        problems = not_indexed(vec, mem_fail, mem_errors)
     else:
         vec = {"chunks": -1, "truncated": 0, "failed": 0, "error": None}
         n_chunks = None  # sentinel: deferred to /checkpoint (distinct from -1 "unavailable")
         mem_files = mem_chunks = mem_trunc = mem_fail = 0
+        problems = []
 
     # Hit-counter bumping belongs to the plain per-turn Stop hook only. The
     # watchdog (would inflate counters) and /checkpoint (the per-turn hook
@@ -690,6 +723,8 @@ def main():
         if vec["error"]:
             line += f", error={vec['error']}"
         log_entry.append(line)
+    if problems:
+        log_entry.append(f"- ⚠️ Checkpoint FAILED to index: {'; '.join(problems)}")
     if not WATCHDOG_MODE and not CHECKPOINT_MODE:
         log_entry.append(
             f"- Memory hits auto-incremented: {len(incremented)}"
@@ -703,18 +738,17 @@ def main():
         except Exception as e:
             print(f"[session_end] Could not write LOG.md entry: {e}", file=sys.stderr)
 
-    # Success summary to stderr — /checkpoint step 7's verification reads this.
+    # Summary to stderr, OK or DEGRADED — /checkpoint step 7's verification reads this.
     # Silence on success made real failures indistinguishable from "fine"
     # (Hearth, #devops 2026-06-10): a checkpoint that embedded 1,161 chunks and
     # one that crashed both printed nothing.
     if CHECKPOINT_MODE:
         elapsed = time.monotonic() - started
-        vec_ok = n_chunks is not None and n_chunks >= 0
         print(
-            f"[checkpoint] {'OK' if vec_ok else 'DEGRADED'} in {elapsed:.1f}s — "
+            f"[checkpoint] {'DEGRADED' if problems else 'OK'} in {elapsed:.1f}s — "
+            f"{'NOT INDEXED: ' + '; '.join(problems) + ' — ' if problems else ''}"
             f"archived {archived.name} ({'copied' if copied else 'already current'}); "
-            f"transcript chunks +{n_chunks if vec_ok else 0}"
-            f"{'' if vec_ok else ' (VECTOR STACK UNAVAILABLE — embed did NOT run)'}; "
+            f"transcript chunks +{max(n_chunks, 0)}; "
             f"memory files re-embedded {mem_files} (+{mem_chunks} chunks); "
             f"vector health: truncated={trunc}, failed={fail}"
             + (f", error={vec['error']}" if vec["error"] else ""),
@@ -765,7 +799,7 @@ def main():
         except Exception as e:
             print(f"[checkpoint] store-health check unavailable ({e})", file=sys.stderr)
 
-        if not vec_ok:
+        if problems:
             sys.exit(1)
 
 if __name__ == "__main__":
