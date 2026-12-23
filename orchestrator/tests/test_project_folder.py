@@ -341,8 +341,19 @@ def test_a_parent_below_the_home_folder_is_still_used(under_home, args):
     assert [p.name for p in (engine / "transcripts").glob("*.jsonl")] == ["mine.jsonl"]
 
 
-def test_nothing_above_a_folder_outside_home_is_searched(tmp_path, monkeypatch):
-    _set_home(monkeypatch, tmp_path / "home")
-    (tmp_path / "home").mkdir()
-    _session(tmp_path / "config", claude_dirs.project_dir_names(tmp_path)[0], "above", tmp_path, 1_000_000)
-    assert claude_dirs.find_transcript(tmp_path / "config" / "projects", [str(tmp_path / "srv" / "app")]) is None
+@pytest.mark.parametrize("args", [[], ["--cwd", "."]], ids=["current folder", "explicit cwd"])
+@pytest.mark.parametrize("where, used", [("inside", True), ("outside", False)])
+def test_a_parents_session_is_used_only_inside_home(elsewhere, monkeypatch, where, used, args):
+    """The same project with a session in its parent, once below the home folder and once not."""
+    engine, _, _ = elsewhere
+    root = engine.parents[1]
+    home = root / "home"
+    parent = (home if where == "inside" else root) / "work"
+    project = parent / "app"
+    project.mkdir(parents=True)
+    home.mkdir(exist_ok=True)
+    _set_home(monkeypatch, home)
+    _session(root / "config", claude_dirs.project_dir_names(parent)[0], "parents", parent, 1_000_000)
+    r = _run_session_end(engine, project, args=args)
+    archived = [p.name for p in (engine / "transcripts").glob("*.jsonl")]
+    assert (r.returncode, archived) == ((0, ["parents.jsonl"]) if used else (1, [])), r.stderr
