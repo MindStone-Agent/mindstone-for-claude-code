@@ -14,9 +14,10 @@ both write the same new bytes at the end, duplicating them.
 
 from __future__ import annotations
 
-import fcntl
 import os
 from pathlib import Path
+
+import oscompat
 
 # Bytes compared at the archive's start and end to confirm it is still a prefix.
 TAIL_CHECK = 64 * 1024
@@ -34,7 +35,7 @@ def mirror(src: Path, dst: Path) -> bool:
     """
     lock = dst.with_name(dst.name + ".lock")  # not *.jsonl: no glob picks it up
     with open(lock, "a") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
+        oscompat.lock(lk.fileno())
         return _mirror_locked(src, dst)
 
 

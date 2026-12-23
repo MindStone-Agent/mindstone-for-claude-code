@@ -1,6 +1,7 @@
 """Shared pieces of the Fleet Phase 0 reporter (synapse#31): config, rate limits, the sender.
 
-Standard library only, POSIX only (the sender forks; without fork every event is dropped).
+Standard library only, POSIX only: the sender forks, so where there is no fork (Windows) Fleet
+is off whatever synapse.toml says, and the hooks exit at once.
 Everything here is on a hook's critical path, so nothing waits on the network in the hook's
 own process.
 
@@ -10,7 +11,6 @@ which points the reporter at a temp config and a fake Synapse; nothing sets them
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
@@ -24,6 +24,10 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+# By file, not as `hooks.oscompat`: any other module named hooks on the path would win.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+import oscompat  # noqa: E402
 
 ORCHESTRATOR_DIR = Path(__file__).resolve().parents[1]
 CONFIG_PATH = Path(os.environ.get("MS4CC_SYNAPSE_TOML", ORCHESTRATOR_DIR / "config" / "synapse.toml"))
@@ -75,10 +79,15 @@ def _read_config() -> dict | None:
         return None
 
 
+def can_send() -> bool:
+    """Whether this platform can send from a detached child at all (tests send inline)."""
+    return hasattr(os, "fork") or os.environ.get("MS4CC_FLEET_INLINE") == "1"
+
+
 def fleet_enabled() -> bool:
     """`[fleet] enabled = true`, whatever else is set. Bootstrap installs the status line only
-    then, and removes it again when this is false."""
-    data = _read_config()
+    then, and removes it again when this is false. Always false where Fleet can't send."""
+    data = _read_config() if can_send() else None
     fleet = data.get("fleet") if data else None
     return isinstance(fleet, dict) and fleet.get("enabled") is True
 
@@ -110,8 +119,9 @@ def fleet_config() -> FleetConfig | None:
     Off unless synapse.toml has `[fleet]` with `enabled = true`. The handle comes from the
     `[synapse]` table (the status-line JSON doesn't name the agent) and the token from
     ~/.synapse/<handle>.token, the agent's own existing token: an agent reports only about
-    itself (synapse#31 section 1). On a Python without tomllib (3.10) Fleet is simply off."""
-    data = _read_config()
+    itself (synapse#31 section 1). On a Python without tomllib (3.10), and
+    on Windows, Fleet is simply off."""
+    data = _read_config() if can_send() else None
     if data is None:
         return None
     fleet = data.get("fleet")
@@ -159,7 +169,7 @@ def update_claims(handle: str, change) -> list[str]:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock = os.open(path.parent / f".{handle}.lock", os.O_CREAT | os.O_WRONLY, 0o600)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        oscompat.lock(lock)
         try:
             ids = path.read_text(encoding="utf-8").split()
         except OSError:
@@ -231,7 +241,7 @@ def _lock(fd: int, wait_s: float = LOCK_WAIT_S) -> bool:
     deadline = time.monotonic() + wait_s
     while True:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            oscompat.try_lock(fd)
             return True
         except BlockingIOError:
             if time.monotonic() >= deadline:

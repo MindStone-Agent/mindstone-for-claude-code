@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import random
 import sqlite3
 import string
@@ -285,7 +286,8 @@ def test_backup_is_owner_only(tmp_path, monkeypatch, capsys):
     rb.main()
     capsys.readouterr()
     assert len(list(tmp_path.glob("vectors.db.bak-rescrub-*"))) == 2
-    assert stat.S_IMODE(backups[0].stat().st_mode) == 0o600
+    if os.name != "nt":  # Windows has no mode bits
+        assert stat.S_IMODE(backups[0].stat().st_mode) == 0o600
 
 
 def test_extract_turn_scrubs_each_turn():
@@ -636,7 +638,7 @@ def test_seed_from_is_read_only_and_safe_on_odd_paths(tmp_path, monkeypatch, cap
     monkeypatch.setattr(sys, "argv", ["rescrub", "--db", str(db), "--apply", "--seed-from", str(missing)])
     assert rb.main() == 2
     assert not missing.exists()
-    odd = tmp_path / "snap#1?x.db"
+    odd = tmp_path / ("snap#1x.db" if os.name == "nt" else "snap#1?x.db")  # Windows names can't hold "?"
     import shutil
 
     shutil.copy(db, odd)

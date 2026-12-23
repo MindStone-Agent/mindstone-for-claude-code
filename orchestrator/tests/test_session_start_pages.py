@@ -6,7 +6,6 @@ agent only as a 2 KB preview."""
 
 from __future__ import annotations
 
-import fcntl
 import io
 import json
 import os
@@ -24,6 +23,7 @@ import pytest
 HOOKS = Path(__file__).resolve().parents[1] / "hooks"
 sys.path.insert(0, str(HOOKS))
 
+import oscompat  # noqa: E402
 import session_start as ss  # noqa: E402
 
 HOOK_CAP = 10_000
@@ -277,8 +277,9 @@ def test_the_saved_text_is_private(tmp_path, monkeypatch):
     ss.shared_page_text("s1", "startup", 6, lambda: "secret text")
     saved = list((tmp_path / "share").glob("*.txt"))
     assert len(saved) == 1 and saved[0].read_text() == "secret text"
-    assert (saved[0].stat().st_mode & 0o777) == 0o600
-    assert ((tmp_path / "share").stat().st_mode & 0o777) == 0o700
+    if os.name != "nt":  # Windows has no mode bits; the folder inherits the user's temp ACL
+        assert (saved[0].stat().st_mode & 0o777) == 0o600
+        assert ((tmp_path / "share").stat().st_mode & 0o777) == 0o700
 
 
 def test_a_held_lock_falls_back_to_building_here(tmp_path, monkeypatch):
@@ -289,7 +290,7 @@ def test_a_held_lock_falls_back_to_building_here(tmp_path, monkeypatch):
     lock = next((tmp_path / "share").glob("*.lock"))
     result = []
     with open(lock, "a") as held:
-        fcntl.flock(held, fcntl.LOCK_EX)
+        oscompat.lock(held.fileno())
         t = threading.Thread(target=lambda: result.append(ss.shared_page_text("s1", "startup", 6, lambda: "built here")), daemon=True)
         t.start()
         t.join(5)
@@ -318,7 +319,9 @@ def test_six_processes_started_together_get_one_text(tmp_path):
     assert len(set(outs)) == 1, outs
 
 
-@pytest.mark.parametrize("make", ["group_readable", "symlink"])
+@pytest.mark.parametrize("make", [
+    pytest.param("group_readable", marks=pytest.mark.skipif(os.name == "nt", reason="no mode bits on Windows")),
+    "symlink"])
 def test_a_share_folder_others_can_reach_is_not_used(tmp_path, monkeypatch, make):
     """On a shared /tmp another user could make the folder first: then nothing is read
     from it or written to it, and the page builds its own text."""
@@ -423,6 +426,7 @@ def test_old_copies_are_pruned_and_a_held_lock_is_not(tmp_path, monkeypatch):
     assert names == {".txt", ".lock"}
 
 
+@pytest.mark.skipif(os.name == "nt", reason="no O_NOFOLLOW on Windows; only the user can write in their temp folder")
 def test_a_link_planted_at_the_saved_copy_is_not_followed(tmp_path, monkeypatch):
     share = tmp_path / "share"
     monkeypatch.setattr(ss, "PAGE_SHARE_DIR", share)
@@ -442,7 +446,7 @@ def test_a_lock_that_never_frees_says_so_on_stderr(tmp_path, monkeypatch, capsys
     ss.shared_page_text("s1", "startup", 6, lambda: "first")
     lock = next((tmp_path / "share").glob("*.lock"))
     with open(lock, "a") as held:
-        fcntl.flock(held, fcntl.LOCK_EX)
+        oscompat.lock(held.fileno())
         assert ss.shared_page_text("s1", "startup", 6, lambda: "own") == "own"
     assert "no lock after" in capsys.readouterr().err
 

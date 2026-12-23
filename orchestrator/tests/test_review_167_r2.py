@@ -9,6 +9,8 @@ import re
 import sys
 from pathlib import Path
 
+import pytest
+
 HOOKS = Path(__file__).resolve().parents[1] / "hooks"
 sys.path.insert(0, str(HOOKS))
 import pre_compact as pc  # noqa: E402
@@ -99,6 +101,7 @@ def _share(tmp_path, monkeypatch):
     return share
 
 
+@pytest.mark.skipif(os.name == "nt", reason="no O_NOFOLLOW on Windows; only the user can write in their temp folder")
 def test_a_link_planted_at_the_lock_is_not_followed(tmp_path, monkeypatch, capsys):
     share = _share(tmp_path, monkeypatch)
     assert ss.shared_page_text("s", "startup", 6, lambda: "T") == "T"
