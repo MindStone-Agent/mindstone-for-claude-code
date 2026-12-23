@@ -63,7 +63,7 @@ def test_upsert_accepts_a_lone_surrogate(tmp_path):
     vec_len = dim or 768
     chunk = Chunk(source_type="transcript", source_path="/tmp/t.jsonl", start_line=1, end_line=1,
                   text=f"turn text {LONE} cut")
-    assert store.upsert([chunk], [[0.0] * vec_len]) == 1
+    assert store.upsert([chunk], [[1.0] + [0.0] * (vec_len - 1)]) == 1  # non-zero: an all-zero vector is a failed embed, never stored (#113)
     store.close()
     # The lock itself is checked with the store still open, in the rollback test below.
     other = VectorStore(db)
@@ -80,7 +80,7 @@ def test_failed_upsert_rolls_back_and_frees_the_lock(tmp_path):
     store.init_schema()
     chunk = Chunk(source_type="memory", source_path="/tmp/a.md", start_line=1, end_line=1, text="a memory")
     with pytest.raises(Exception):
-        store.upsert([chunk], [[0.0] * 3])  # the vec table wants the full dimension
+        store.upsert([chunk], [[1.0, 0.0, 0.0]])  # non-zero, as an all-zero vector is skipped (#113); the vec table wants the full dimension
     rows = store._conn_or_init().execute("SELECT COUNT(*) FROM chunks WHERE source_path = ?", ("/tmp/a.md",)).fetchone()[0]
     assert rows == 0, f"a failed upsert left {rows} partial row(s)"
     probe = sqlite3.connect(db, timeout=0.2)
