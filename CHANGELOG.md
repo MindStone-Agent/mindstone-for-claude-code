@@ -54,6 +54,8 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   indexed still read as `[checkpoint] OK` with exit 0. Each of those now prints `[checkpoint] DEGRADED
   … NOT INDEXED: <what and why>`, goes in LOG.md and exits 1. A store that can't be opened is
   reported the same way instead of ending in a traceback with no LOG entry.
+  LOG.md is written and read as UTF-8, and SessionStart still loads a log that holds entries
+  written on Windows before that.
 - **The checkpoint, handoff and context meter find this project's own transcript.** Claude Code
   names a project's folder by turning every character that isn't a letter or digit into "-". Three
   hooks replaced only "/", so for a path with a dot, an underscore or a space (on any platform), and

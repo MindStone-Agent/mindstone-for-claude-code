@@ -652,7 +652,8 @@ def assemble_context(active_projects: set) -> str:
 
     # --- Recent LOG tail for continuity ---
     if LOG_FILE.exists():
-        log_text = LOG_FILE.read_text()
+        # "replace": entries written on Windows before the log was UTF-8 hold bytes that aren't.
+        log_text = LOG_FILE.read_text(encoding="utf-8", errors="replace")
         lines = log_text.split("\n")
         tail = "\n".join(lines[-LOG_TAIL_LINES:])
         add(TIER_LOG, "## RECENT LOG (tail for continuity)\n" + tail, label="RECENT LOG")

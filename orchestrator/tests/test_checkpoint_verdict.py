@@ -65,7 +65,8 @@ class Checkpoint:
         (self.orch / "memory").mkdir()
         self.memory = self.orch / "memory" / "feedback_a.md"
         self.write(self.memory, "---\nname: a\ndescription: a rule\n---\n\nthe body of a rule\n")
-        self.write(self.orch / "LOG.md", "# Log\n")
+        for name in ("IDENTITY", "USER", "LOG"):
+            self.write(self.orch / f"{name}.md", f"# {name}\n")
         self.db = self.orch / "vectors.db"
         self.archive = self.orch / "transcripts" / "s1.jsonl"
         self.live = root / "claude" / "projects" / "-p" / "s1.jsonl"
@@ -78,18 +79,21 @@ class Checkpoint:
 
     def run(self, session: str = "s1", before: str = "", url: str | None = None):
         """Run step 7. `before` is code that runs in the same process, ahead of the script."""
-        script = self.orch / "hooks" / "session_end.py"
+        r = self.script("session_end.py", ["--session-id", session], before, url)
+        return r.returncode, r.stderr.decode("utf-8", "replace")
+
+    def script(self, name: str, args: list[str], before: str = "", url: str | None = None):
+        script = self.orch / "hooks" / name
         code = (f"import sys, runpy; sys.path.insert(0, {str(script.parent)!r})\n{before}\n"
-                f"sys.argv = [{str(script)!r}, '--session-id', {session!r}]\n"
+                f"sys.argv = {[str(script), *args]!r}\n"
                 f"runpy.run_path({str(script)!r}, run_name='__main__')")
         env = {k: v for k, v in os.environ.items()
                if k not in ("CLAUDE_CODE_SESSION_ID", "CAIRN_WATCHDOG_MODE", "EMBEDDER_API_KEY", "EMBEDDER_MODEL",
                             "PYTHONUTF8", "PYTHONIOENCODING")}  # Windows' own defaults, not UTF-8
         env |= {"CAIRN_CHECKPOINT_MODE": "1", "CLAUDE_CONFIG_DIR": str(self.root / "claude"),
                 "EMBEDDER_BASE_URL": url or self.url, "NO_PROXY": "127.0.0.1"}
-        r = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, env=env, cwd=self.root,
-                           stdin=subprocess.DEVNULL, timeout=120)
-        return r.returncode, r.stderr.decode("utf-8", "replace")
+        return subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, env=env, cwd=self.root,
+                              stdin=subprocess.DEVNULL, timeout=120)
 
     def stored(self, source_type: str) -> int:
         conn = sqlite3.connect(self.db)
@@ -233,3 +237,24 @@ def test_the_store_fails_between_the_two_passes(checkpoint):
               "vectorstore.VectorStore.init_schema = init_schema")
     assert_degraded(checkpoint.run(before=second), "memory not indexed: database is locked")
     assert checkpoint.stored("transcript") >= 1
+
+
+# ---------------------------------------------------------------- the next session can read the log
+
+# A platform whose default is not UTF-8, on any machine: a read that names no encoding gets Windows' default.
+ANSI_READS = ("import pathlib\nreal = pathlib.Path.read_text\n"
+              "def read_text(self, encoding=None, errors=None): return real(self, encoding or 'cp1252', errors)\n"
+              "pathlib.Path.read_text = read_text")
+
+
+@pytest.mark.parametrize("older", [b"", b"### Auto-archive \x97 written on Windows before the log was UTF-8\n"],
+                         ids=["new log", "log with an older Windows entry"])
+def test_session_start_loads_the_log_after_a_failed_checkpoint(checkpoint, older):
+    log = checkpoint.orch / "LOG.md"
+    log.write_bytes(b"# Log\n" + older)
+    checkpoint.write(checkpoint.db, "this is not a database, " * 200)
+    assert_degraded(checkpoint.run(), "transcript not indexed")
+    r = checkpoint.script("session_start.py", [], before=ANSI_READS)
+    assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
+    context = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert "Checkpoint FAILED to index" in context and "DEGRADED BOOT" not in context and "feedback_a" in context
