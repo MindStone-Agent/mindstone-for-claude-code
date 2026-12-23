@@ -83,9 +83,10 @@ class Checkpoint:
                 f"sys.argv = [{str(script)!r}, '--session-id', {session!r}]\n"
                 f"runpy.run_path({str(script)!r}, run_name='__main__')")
         env = {k: v for k, v in os.environ.items()
-               if k not in ("CLAUDE_CODE_SESSION_ID", "CAIRN_WATCHDOG_MODE", "EMBEDDER_API_KEY", "EMBEDDER_MODEL")}
+               if k not in ("CLAUDE_CODE_SESSION_ID", "CAIRN_WATCHDOG_MODE", "EMBEDDER_API_KEY", "EMBEDDER_MODEL",
+                            "PYTHONUTF8", "PYTHONIOENCODING")}  # Windows' own defaults, not UTF-8
         env |= {"CAIRN_CHECKPOINT_MODE": "1", "CLAUDE_CONFIG_DIR": str(self.root / "claude"),
-                "EMBEDDER_BASE_URL": url or self.url, "NO_PROXY": "127.0.0.1", "PYTHONUTF8": "1"}
+                "EMBEDDER_BASE_URL": url or self.url, "NO_PROXY": "127.0.0.1"}
         r = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, env=env, cwd=self.root,
                            stdin=subprocess.DEVNULL, timeout=120)
         return r.returncode, r.stderr.decode("utf-8", "replace")
@@ -177,6 +178,7 @@ def test_the_archive_cannot_be_read(checkpoint):
 def test_the_embedder_is_down(checkpoint):
     """The client can be built with no server behind it. Every chunk then fails, with no exception."""
     assert_degraded(checkpoint.run(url="http://127.0.0.1:9/v1"), "transcript chunk(s) failed to embed")
+    assert "Checkpoint FAILED to index" in checkpoint.log()
 
 
 def test_one_transcript_chunk_failed(checkpoint):

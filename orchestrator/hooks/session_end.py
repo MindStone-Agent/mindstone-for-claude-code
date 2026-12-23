@@ -733,7 +733,7 @@ def main():
     log_path = ORCHESTRATOR_DIR / "LOG.md"
     if log_path.exists():
         try:
-            with log_path.open("a") as f:
+            with log_path.open("a", encoding="utf-8", newline="\n") as f:
                 f.write("\n".join(log_entry) + "\n")
         except Exception as e:
             print(f"[session_end] Could not write LOG.md entry: {e}", file=sys.stderr)
