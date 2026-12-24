@@ -122,6 +122,15 @@ if [[ "$TMP/names" -ef "$P" ]]; then
   run "$TMP/names"; check "in other letter case, each hook is there once" "$? $(hooks "$S")" "0 $WANT"
 else echo "  skip - other letter case (this volume tells it apart)"; fi
 
+echo "== the user's own hooks that look like ours =="
+P="$TMP/mine"; project "$P"; home "$TMP/home-mine"; S="$HOME/.claude/settings.json"; run "$P"
+O="$(cd "$P/orchestrator" && pwd)"
+mine="$(printf '%s\n' "$O/.venv/bin/python /home/me/own.py" "/usr/bin/env python3 /x$O/hooks/own.py")"
+MSYS2_ARG_CONV_EXCL='*' jq --arg c "$mine" '.hooks.Stop += [{matcher: "*", hooks: ($c | split("\n") | map({type: "command", command: .}))}]' \
+  < "$S" > "$TMP/s.json" && cp "$TMP/s.json" "$S"
+run "$P"; check "our Python on their script, and a longer path that ends like ours, are kept" \
+  "$? $(hooks "$S") $(jq -r '.hooks.Stop[].hooks[].command' < "$S" | tr -d '\r' | grep -c '/own\.py$')" "0 $((WANT + 2)) 2"
+
 echo "== the user's own identity file =="
 P="$TMP/own-id"; project "$P"; echo project > "$P/orchestrator/IDENTITY.md"; home "$TMP/home-id"; C="$HOME/.claude"
 mkdir -p "$C"; echo mine > "$C/IDENTITY.md"
@@ -135,6 +144,15 @@ echo "== settings that aren't UTF-8 =="
 S="$C/settings.json"; rm -f "$S"*; printf '{"env": {"NAME": "Jos\351"}}' > "$S"; before="$(cksum < "$S")"
 bash "$P/orchestrator/bootstrap.sh" > "$TMP/log" 2>&1; check "it stops, and the file is as it was" "$([[ $? != 0 ]] && echo stopped) $(cksum < "$S")" "stopped $before"
 check "and names the file and the reason" "$(grep -c "settings.json is not UTF-8" "$TMP/log")" 1
+
+echo "== settings that aren't one object =="
+for text in $' \n\t\n' '{"model": "opus"} {"model": "sonnet"}' '["a"]' '{"model": '; do
+  rm -f "$S"*; printf '%s' "$text" > "$S"; before="$(cksum < "$S")"
+  bash "$P/orchestrator/bootstrap.sh" > "$TMP/log" 2>&1
+  check "it stops, says so, and leaves the file: ${text:0:12}" \
+    "$([[ $? != 0 ]] && echo stopped) $(grep -c "does not hold one settings object" "$TMP/log") $(cksum < "$S")" "stopped 1 $before"
+done
+printf 'null' > "$S"; run "$P"; check "null counts as no settings" "$? $(hooks "$S")" "0 $WANT"
 
 if $WINDOWS; then
   echo "== Windows =="
