@@ -236,11 +236,13 @@ c='"/a b/orchestrator/.venv/bin/python" "/c d/orchestrator/fleet/statusline.py"'
 jq -n --arg c "$c" '{statusLine: {type: "command", command: $c}}' > "$TMP/q4.json"
 assert "two different quoted dirs are the user's, and left alone" "$(merge_sl_off "$TMP/q4.json" | jq -r .statusLine.command)" "$c"
 
-echo "== hooks under another spelling of the same dir (\$ours, from lib/hook_commands.py) =="
+echo "== hooks under another spelling of the same dir (the exact commands in \$ours, from lib/hook_commands.py) =="
 jq -n '{hooks: {Stop: [{matcher: "*", hooks: [{type: "command", command: "/link/.venv/bin/python /link/hooks/session_end.py"},
-  {type: "command", command: "/link/.venv/bin/python /home/user/mine.py"}]}]}}' > "$TMP/spelled.json"
-assert "ours is replaced, the user's script is kept" "$(jq -c --arg orch "$ORCH" --argjson ours '["/link/hooks/"]' --slurpfile frag "$TMP/fragment.json" \
-  -f "$FILTER" "$TMP/spelled.json" | jq -c '[.hooks.Stop[].hooks[].command]')" "[\"/link/.venv/bin/python /home/user/mine.py\",\"$ORCH/.venv/bin/python $ORCH/hooks/session_end.py\"]"
+  {type: "command", command: "/link/.venv/bin/python /home/user/mine.py"},
+  {type: "command", command: "/elsewhere/link/hooks/mine.py"}]}]}}' > "$TMP/spelled.json"
+echo '["/link/.venv/bin/python /link/hooks/session_end.py"]' > "$TMP/ours.json"
+assert "ours is replaced, the user's scripts are kept" "$(jq -c --arg orch "$ORCH" --slurpfile ours "$TMP/ours.json" --slurpfile frag "$TMP/fragment.json" \
+  -f "$FILTER" "$TMP/spelled.json" | jq -c '[.hooks.Stop[].hooks[].command]' | tr -d '\r')" "[\"/link/.venv/bin/python /home/user/mine.py\",\"/elsewhere/link/hooks/mine.py\",\"$ORCH/.venv/bin/python $ORCH/hooks/session_end.py\"]"
 
 echo "== the REAL settings.fragment.json, substituted as bootstrap does =="
 REAL="$HERE/../settings.fragment.json"

@@ -311,11 +311,16 @@ else
   fi
 
   if [[ -s "$SETTINGS_FILE" ]]; then
-    ours=$(hook_commands ours "$(native "$ORCHESTRATOR_DIR")" "$(native "$SETTINGS_FILE")")
+    hook_commands ours "$(native "$ORCHESTRATOR_DIR")" "$(native "$SETTINGS_FILE")" > "$MERGE_DIR/ours.json"
+    # jq accepts an empty stream or several documents, and would write back an empty or invalid file.
+    if [[ "$(run_jq -n '[inputs] | length == 1 and (.[0] | type == "object" or . == null)' < "$SETTINGS_FILE" 2>/dev/null)" != true ]]; then
+      echo "  ERROR: $SETTINGS_FILE does not hold one settings object. It was left as it is. Fix it, then re-run."
+      exit 1
+    fi
     cp "$SETTINGS_FILE" "${SETTINGS_FILE}.backup.$(date +%s)"
     sl_before=$(run_jq -c '.statusLine // null' < "$SETTINGS_FILE" 2>/dev/null || echo null)
     # Merge hooks PER-EVENT (orchestrator/lib/merge-settings.jq): re-add the
-    # MS4CC-managed entries (command path under $ORCHESTRATOR_DIR, however it is spelled) fresh from the
+    # MS4CC-managed entries (a script under $ORCHESTRATOR_DIR, however it is spelled) fresh from the
     # fragment so re-runs stay idempotent and don't stack duplicates, while
     # PRESERVING any hook the operator added on top of the framework. The old
     # `.hooks = $frag[0].hooks` overwrite dropped those foreign hooks (#68).
@@ -324,7 +329,7 @@ else
     # the MS4CC compaction-handoff design — harness auto-compact is the backstop,
     # PreCompact is the handoff floor. MS4CC (Claude Code) substrate only, NOT
     # MindStone-proper (its no-compaction rule does not apply). See docs/scri-38-cc-*.md.
-    if ! run_jq --arg orch "$ORCHESTRATOR_DIR" --argjson ours "$ours" --argjson fleet "$FLEET_ON" \
+    if ! run_jq --arg orch "$ORCHESTRATOR_DIR" --slurpfile ours ours.json --argjson fleet "$FLEET_ON" \
          --slurpfile frag fragment.json -f merge.jq < "$SETTINGS_FILE" > "${SETTINGS_FILE}.tmp"; then
       rm -f "${SETTINGS_FILE}.tmp"
       echo "  ERROR: could not merge the hooks into $SETTINGS_FILE. It was left as it is."

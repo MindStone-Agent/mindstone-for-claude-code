@@ -74,14 +74,16 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
     path of ASCII letters, digits and `_./:@%+,-` is written as before.
   - A hook that names a file in this install's `hooks/` or `fleet/` through a link, or in other letter
     case (where the volume ignores case), is now recognized as ours. Bootstrap run under
-    a second name of the same folder used to add every hook again.
+    a second name of the same folder used to add every hook again. A user's hook that runs our Python
+    on their own script, or whose path only ends like ours, is kept.
   - The Fleet status line is recognized with a quoted path too, so a re-run doesn't wrap it in itself.
     It is still not installed when the path has whitespace.
   Thanks to @poncema4 for this fix.
 - **bootstrap leaves a user's file alone when it can't do better:** `IDENTITY.md`, `USER.md` and
   `LOG.md` in the config folder are moved to `.backup` only once the link that replaces them exists,
   and a `settings.json` that isn't UTF-8 stops the merge with a message (`jq` replaced each letter it
-  couldn't read, and saved that).
+  couldn't read, and saved that). So does one that isn't a single JSON object: an empty or
+  two-part file was "merged" into an empty or invalid one.
   Thanks to @poncema4 for this fix.
 - **bootstrap links the memory folder under the name Claude Code uses** when the project's path has a
   dot, an underscore or a space (any platform), and both it and Synapse setup follow
@@ -92,7 +94,7 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   `test_install_end_to_end.sh` installs twice into a throwaway home and runs every hook;
   `test_bootstrap.sh` checks what bootstrap does to a user's own files and settings.
   Thanks to @poncema4 for this fix.
-- **Files, pipes and output are UTF-8 on Windows too.** Python's default there is the ANSI code page.
+- **Files, pipes and output are UTF-8 on Windows too** (#185). Python's default there is the ANSI code page.
   One emoji in a memory file stopped SessionStart from loading anything, with exit code 0: no
   identity and no rules. Dashes and quotes came back garbled, and each rewrite of a memory file
   turned its line endings into CRLF. Every text read, write and subprocess pipe in the engine now

@@ -10,7 +10,7 @@
 #   $frag    slurpfile of the fragment, already $ORCHESTRATOR_DIR-substituted;
 #            the fragment object is $frag[0]
 #   $orch    the absolute orchestrator dir. A hook entry is "MS4CC-managed" iff
-#            its command string contains "$orch/" (every fragment command is
+#            it is listed in $ours, or, without $ours, contains "$orch/" (every fragment command is
 #            "$ORCHESTRATOR_DIR/.venv/bin/python $ORCHESTRATOR_DIR/hooks/…", so
 #            the trailing slash also avoids a "/opt/orch" vs "/opt/orchestra"
 #            prefix collision).
@@ -26,10 +26,10 @@
 
 # Strip managed command-entries from an event's matcher-group array, then drop
 # any group left empty.
-# $ours (optional): "<dir>/hooks/" and "<dir>/fleet/" in the other spellings these settings use for
-# the same dir (a link, other letter case, C:/proj for /c/proj), found by lib/hook_commands.py.
+# $ours (a slurpfile, from lib/hook_commands.py): the commands in these settings that are ours,
+# exactly as written, however they spell $orch. Without it, the "$orch/" rule above decides.
 def managed($orch):
-  . as $c | any(($orch + "/"), (($ARGS.named.ours // [])[]); . as $o | $c | contains($o));
+  . as $c | if $ARGS.named.ours then any($ARGS.named.ours[0][]; . == $c) else contains($orch + "/") end;
 
 def strip_managed($orch):
   map(.hooks = ((.hooks // []) | map(select((.command // "") | managed($orch) | not))))
