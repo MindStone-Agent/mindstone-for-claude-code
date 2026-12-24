@@ -51,6 +51,19 @@ Every pull request to `main` adds its entry under **Unreleased**; a PR without o
   The transcripts aren't changed, and the snapshot keeps every old chunk.
 
 ### Fixed
+- **A stopped transcript index keeps its work** (#153). The indexer embedded a transcript's whole
+  new tail in one call and saved nothing until it finished, so a run stopped near the end of a long
+  session (a hook timeout, a closed terminal, Ctrl-C) saved nothing, and the next run started over.
+  It now embeds and saves about 500 chunks at a time (`SAVE_BATCH`), prints progress with an
+  estimate of the time left when there is more than one batch, and the next run resumes after the
+  last saved batch:
+  - **A batch ends only between lines.** Resume starts after the highest saved line, and a long
+    turn is split into several chunks that share its line, so a cut inside a turn would have saved
+    part of it and skipped the rest for good. A batch runs on past 500 chunks to the end of the turn
+    it is in, so a turn with more than 500 chunks is saved as one batch.
+  - **A failed embed at the end of a batch stops the run.** Those chunks are held back for retry,
+    as before; saving the next batch would have moved the resume point past them.
+  Thanks to @poncema4 for finding that a stop inside a long turn lost the rest of it.
 - **MS4CC installs on Windows (Git Bash).** `install.sh` stopped at once without `rsync`, which Git for
   Windows doesn't have, and `bootstrap.sh` could not have finished:
   - **Without rsync** the engine folders are mirrored with `cp` and swapped in by renames, so a folder
