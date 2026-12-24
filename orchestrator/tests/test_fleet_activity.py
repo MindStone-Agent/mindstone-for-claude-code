@@ -9,12 +9,17 @@ PostToolUseFailure inside and outside a subagent, SubagentStart / Stop, transcri
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import time
 from pathlib import Path
 
 import pytest
+
+if os.name == "nt":
+    pytest.skip("Fleet is off on Windows (no fork to send from); test_windows_hooks.py covers that",
+                allow_module_level=True)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_fleet_reporter import ORCH, REPORT, SECRET, SID, base, hook, make_env, synapse  # noqa: E402,F401
@@ -23,6 +28,9 @@ sys.path.insert(0, str(ORCH))
 from fleet import activity as A  # noqa: E402
 from fleet.common import activity_transport_ok  # noqa: E402
 from fleet.redact import clean, preview  # noqa: E402
+
+# A shared CI machine is several times slower; what these limits catch is hundreds of times slower.
+TIME_SCALE = float(os.environ.get("MS4CC_TEST_TIME_SCALE", "1"))
 
 PROMPT = "PROMPT_CANARY_never_leaves_9q"
 
@@ -438,7 +446,7 @@ def test_env_secret_rule_is_linear_on_hostile_input():
     for raw in ("my_api_key_" * 6000, "KEY_" * 64000, "a.b-c_" * 45000, "x" * 200 + "=" * 1):
         t = time.perf_counter()
         preview(raw, A.OUTPUT_MAX)
-        assert time.perf_counter() - t < 0.5, raw[:20]
+        assert time.perf_counter() - t < 0.5 * TIME_SCALE, raw[:20]
 
 
 def _pem_b64() -> str:

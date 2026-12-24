@@ -25,12 +25,13 @@ import sys
 import time
 from pathlib import Path
 
-from embedder import Embedder, scrub
+from embedder import Embedder, is_failed_vector, scrub
+from textclean import read_user_text
 try:
     from embedder import SAFE_INPUT_CHARS as _SAFE_INPUT_CHARS
 except ImportError:  # older embedder build without the constant
     _SAFE_INPUT_CHARS = 2400
-from vectorstore import Chunk, VectorStore
+from vectorstore import Chunk, VectorStore, no_lone_surrogates
 
 # ---------------------------------------------------------------------------
 # Chunk sizing
@@ -226,7 +227,8 @@ def _chunk_by_length(text: str, source_path: str, header: str, start_line: int =
 # Transcript chunker (JSONL from Claude Code sessions)
 # ---------------------------------------------------------------------------
 
-def chunk_transcript(jsonl_text: str, source_path: str, start_line_offset: int = 0) -> list[Chunk]:
+def chunk_transcript(jsonl_text: str, source_path: str, start_line_offset: int = 0,
+                     strip_harness: bool = True) -> list[Chunk]:
     """Split a Claude Code session JSONL into conversational chunks.
 
     Each line in the JSONL is a message with a role (user/assistant/system).
@@ -247,6 +249,10 @@ def chunk_transcript(jsonl_text: str, source_path: str, start_line_offset: int =
     pass the tail text plus the number of lines that precede it; line numbers
     become `start_line_offset + i + 1`. This is the basis for incremental
     transcript indexing (only new turns get embedded each checkpoint).
+
+    `strip_harness=False` chunks a user turn's text as it came, as indexing did before
+    #176; only the re-strip (#177) uses it, to confirm that a stored chunk is what this
+    chunker made before it replaces that chunk.
     """
     turns: list[dict] = []
     for i, line in enumerate(jsonl_text.split("\n")):
@@ -257,7 +263,7 @@ def chunk_transcript(jsonl_text: str, source_path: str, start_line_offset: int =
             obj = json.loads(line)
         except Exception:
             continue
-        turn = _extract_turn(obj, line_num=start_line_offset + i + 1)
+        turn = _extract_turn(obj, line_num=start_line_offset + i + 1, strip_harness=strip_harness)
         if turn:
             turns.append(turn)
 
@@ -314,12 +320,148 @@ def chunk_transcript(jsonl_text: str, source_path: str, start_line_offset: int =
         buf_len += add
 
     flush()
+    for c in chunks:  # before embedding: a lone surrogate fails the embedder and SQLite
+        c.text = no_lone_surrogates(c.text)
     return chunks
 
 _BASH_OUTPUT = re.compile(r"<(bash-stdout|bash-stderr|local-command-stdout)>[\s\S]*?</\1>")
 
+# Harness text in a user turn (#175): background-task notices, system reminders, slash-command
+# wrappers and hook output arrive as user turns but are the harness speaking; on Hearth's store
+# they dominated 20% of transcript chunks. Each closed block is indexed as one marker line: a
+# notice keeps its summary, a command its name and arguments. A block is a closing tag and the
+# nearest opening tag before it, so a tag a person typed (unclosed, or before a real block) stays
+# as typed with the words around it. A peer session's message is never changed, and neither is an
+# assistant turn. Blocks are found with str.find, not regexes, in one pass: once a closing tag is
+# missing after some point, no later opening tag has one either, so it is never searched again.
+_MARKER_CAP = 160
+_PEER_TAGS = ("cross-session-message", "agent-message")
+_COMMAND_TAG = re.compile(r"<(command-message|command-name|command-args)>")
+_COMMAND_GAP = re.compile(r"[ \t]*\n?[ \t]*")  # an older format indents each tag on its own line
 
-def _extract_turn(obj: dict, line_num: int) -> dict | None:
+
+def _one_line(text: str, cap: int = _MARKER_CAP) -> str:
+    s = " ".join(text.split())
+    return s if len(s) <= cap else s[: cap - 1] + "…"
+
+
+def _blocks(text: str, opener: str, close: str):
+    """(start, body start, body end, end) of each `close` and the nearest `opener` before it."""
+    pos = 0
+    while (i := text.find(opener, pos)) >= 0:
+        j = text.find(close, i + len(opener))
+        if j < 0:
+            return
+        i = text.rfind(opener, i, j)  # an earlier opener with no close of its own stays as typed
+        yield i, i + len(opener), j, j + len(close)
+        pos = j + len(close)
+
+
+def _sub_blocks(text: str, tag: str, repl) -> str:
+    out, pos = [], 0
+    for start, b0, b1, end in _blocks(text, f"<{tag}>", f"</{tag}>"):
+        out += [text[pos:start], repl(text[b0:b1])]
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _notice_marker(body: str) -> str:
+    summary = next(_blocks(body, "<summary>", "</summary>"), None)
+    words = _one_line(body[summary[1]:summary[2]]) if summary else ""
+    return f"[task notice: {words}]" if words else "[task notice]"
+
+
+def _strip_commands(text: str) -> str:
+    """A run of command-message/-name/-args blocks becomes [command: <name> <args>]."""
+    closes: dict[str, int] = {}  # each tag's next closing tag at or after the last search; -1: none left
+
+    def close_after(tag: str, start: int) -> int:
+        c = closes.get(tag)
+        if c is None or 0 <= c < start:
+            c = closes[tag] = text.find(f"</{tag}>", start)
+        return c
+
+    out, pos, scan = [], 0, 0
+    while (i := text.find("<command-", scan)) >= 0:
+        j, words, found, jump = i, [], False, i + 1
+        while m := _COMMAND_TAG.match(text, j):
+            tag = m.group(1)
+            k = close_after(tag, m.end())
+            if k < 0:
+                break
+            nearer = text.rfind(f"<{tag}>", m.end(), k)
+            if nearer >= 0:  # this opener is typed text: a later one owns the close
+                jump = nearer
+                break
+            if tag != "command-message":
+                words.append(text[m.end():k])
+            j = _COMMAND_GAP.match(text, k + len(tag) + 3).end()
+            found = True
+        if not found:
+            scan = jump
+            continue
+        line = _one_line(" ".join(words))
+        out += [text[pos:i], f"[command: {line}]\n" if line else "[command]\n"]
+        pos = scan = j
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _strip_segment(text: str) -> str:
+    text = _sub_blocks(text, "task-notification", _notice_marker)
+    text = _sub_blocks(text, "system-reminder", lambda _: "[system reminder]")
+    text = _sub_blocks(text, "user-prompt-submit-hook", lambda _: "[hook output]")
+    return _strip_commands(text)
+
+
+def _peer_messages(text: str):
+    """(start, end) of each peer session's message, <cross-session-message ...> or
+    <agent-message ...> (Claude Code has used both), up to its own closing tag."""
+    nxt = {t: -2 for t in _PEER_TAGS}  # each tag's next opener at or after pos; -2 unknown, -1 none left
+    pos = 0
+    while True:
+        for t in _PEER_TAGS:
+            if nxt[t] != -1 and nxt[t] < pos:
+                nxt[t] = text.find(f"<{t}", pos)
+        live = [(i, t) for t, i in nxt.items() if i >= 0]
+        if not live:
+            return
+        i, t = min(live)
+        after = i + len(t) + 1
+        if text[after:after + 1] not in (">", " ", "\t", "\n", "\r"):
+            pos = i + 1
+            continue
+        j = text.find(f"</{t}>", after)
+        if j < 0:
+            nxt[t] = -1  # no closing tag after here, so none after any later opener either
+            pos = i + 1
+            continue
+        yield i, j + len(t) + 3
+        pos = j + len(t) + 3
+
+
+def _strip_harness_text(content: str) -> str:
+    """A user turn's harness blocks as marker lines; peer messages inside it as they came."""
+    out, pos = [], 0
+    for start, end in _peer_messages(content):
+        out += [_strip_segment(content[pos:start]), content[start:end]]
+        pos = end
+    out.append(_strip_segment(content[pos:]))
+    return "".join(out)
+
+
+def _meta_text(content: str) -> str:
+    """An isMeta user line is the harness (an expanded skill, a re-invocation note), except a
+    peer session's message, which arrives the same way: keep the message, else one marker line."""
+    peers = [content[a:b] for a, b in _peer_messages(content)]
+    if peers:
+        return "\n".join(peers)
+    first = next((ln for ln in content.splitlines() if ln.strip()), "")
+    return f"[harness text: {_one_line(first, 80)}]" if first else ""
+
+
+def _extract_turn(obj: dict, line_num: int, strip_harness: bool = True) -> dict | None:
     """Flatten a Claude Code transcript line into {role, content, line_num}."""
     # Claude Code JSONL format varies by version. Try common shapes.
     role = None
@@ -365,6 +507,8 @@ def _extract_turn(obj: dict, line_num: int) -> dict | None:
         return None
 
     content = "\n".join(p for p in content_parts if p).strip()
+    if role == "user" and strip_harness:  # harness text arrives as user turns (#175)
+        content = _meta_text(content) if obj.get("isMeta") else _strip_harness_text(content)
     # Bash-mode output pasted into a user turn is tool output too: keep a
     # marker, never the body (MS4CC#117).
     content = _BASH_OUTPUT.sub(r"<\1>[output omitted]</\1>", content).strip()
@@ -401,8 +545,8 @@ class Indexer:
         started = time.monotonic()
         for b in range(batches):
             part = chunks[b * SAVE_BATCH:(b + 1) * SAVE_BATCH]
-            vectors = self.embedder.embed_batch([c.text for c in part])
-            stored += self.store.upsert(part, vectors)
+            kept, vectors = self._storable(part, self.embedder.embed_batch([c.text for c in part]))
+            stored += self.store.upsert(kept, vectors)
             done = min(total, (b + 1) * SAVE_BATCH)
             if batches > 1:
                 elapsed = time.monotonic() - started
@@ -417,13 +561,19 @@ class Indexer:
             return 0
         # Scrub before chunking: a split can cut a secret across two chunks,
         # and a half-token matches no rule (upsert scrubs each chunk again).
-        text = scrub(path.read_text())
+        text = scrub(read_user_text(path))
         chunks = chunk_markdown(text, str(path))
         if not chunks:
             return 0
+        # Embed BEFORE deleting: if any chunk failed, keep the previous chunks and
+        # raise, so the caller doesn't record this file's hash and retries it.
+        vectors = self.embedder.embed_batch([c.text for c in chunks])
+        failed = sum(1 for v in vectors if is_failed_vector(v))
+        if failed:
+            raise RuntimeError(f"embedding failed for {failed}/{len(chunks)} chunk(s) of "
+                               f"{path.name}; kept the previous chunks, will retry")
         # Delete any existing chunks for this path (handles file updates)
         self.store.delete_by_source_path(str(path))
-        vectors = self.embedder.embed_batch([c.text for c in chunks])
         n = self.store.upsert(chunks, vectors)
         self._log(f"  indexed memory: {path.name} → {n} chunks")
         return n
@@ -446,7 +596,7 @@ class Indexer:
         """
         if not path.exists():
             return 0
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         total_lines = text.count("\n") + 1
         last_embedded = self.store.max_end_line_for_source(str(path))
 
@@ -475,6 +625,33 @@ class Indexer:
         self._log(f"  indexed transcript (full baseline): {path.name} → {n} chunks")
         return n
 
+    def _storable(self, chunks: list, vectors: list) -> tuple[list, list]:
+        """Drop failed embeds without moving the resume point past a retryable one.
+
+        Transcript indexing resumes from the highest stored end_line. A failure
+        that runs to the END of the pass looks like an outage: stop before it so
+        the next checkpoint retries it. A failure with a success AFTER it means
+        the embedder was up, so the chunk itself is the problem: drop just that
+        one (counted in failed=N), or it would wedge the transcript and re-embed
+        the whole growing tail every checkpoint.
+        """
+        n = len(vectors)
+        tail = n
+        while tail and is_failed_vector(vectors[tail - 1]):
+            tail -= 1
+        # A long turn is hard-split into chunks that share its line number. Back
+        # off to a chunk that ENDS before the retried one starts, or resuming
+        # from max(end_line) would skip the rest of that turn.
+        if tail < n:
+            while tail and chunks[tail - 1].end_line >= chunks[tail].start_line:
+                tail -= 1
+        keep = [i for i in range(tail) if not is_failed_vector(vectors[i])]
+        if len(keep) < n:
+            print(f"[indexer] {n - len(keep)}/{n} chunk(s) not stored "
+                  f"({tail - len(keep)} failed mid-pass and dropped, "
+                  f"{n - tail} retry next run)", file=sys.stderr)
+        return [chunks[i] for i in keep], [vectors[i] for i in keep]
+
     def backfill(self, memory_dir: Path | None, transcripts_dir: Path | None) -> dict:
         """Re-index everything in the given directories. Returns counts."""
         counts = {"memory": 0, "transcript": 0}
@@ -497,6 +674,8 @@ class Indexer:
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
+    import oscompat
+    oscompat.utf8_stdio()
     import sys
     from pathlib import Path
 

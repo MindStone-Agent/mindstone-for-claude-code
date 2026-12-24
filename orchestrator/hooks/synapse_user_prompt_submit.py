@@ -25,6 +25,9 @@ HOOK_FILE = Path(__file__).resolve()
 ORCHESTRATOR_DIR = HOOK_FILE.parent.parent
 
 sys.path.insert(0, str(ORCHESTRATOR_DIR.parent))
+sys.path.insert(0, str(HOOK_FILE.parent))
+
+from synapse_digest import render_or_fallback as render_digest  # noqa: E402
 
 # Per-session cursors: see integrations/synapse/state.py. Each Claude Code
 # session keeps its own cursor so one session consuming a mention does not hide
@@ -121,7 +124,7 @@ def main() -> int:
         if not slugs_to_poll:
             return 0
 
-        per_channel_blocks: list[str] = []
+        per_channel: list[tuple[str, list]] = []
         seeded = False
         for slug in slugs_to_poll:
             # This session's own cursor if it has one. Otherwise seed from the
@@ -159,12 +162,7 @@ def main() -> int:
             if not page.messages:
                 continue
 
-            block_lines: list[str] = [f"## #{slug}"]
-            for m in page.messages:
-                block_lines.append(
-                    f"- [{m.created_at}] **{m.sender_handle}**: {m.body}"
-                )
-            per_channel_blocks.append("\n".join(block_lines))
+            per_channel.append((slug, list(page.messages)))
 
             if page.head_cursor:
                 if session_id:
@@ -183,16 +181,14 @@ def main() -> int:
         if session_id and seeded:
             write_session_cursors(cfg, session_id, session_cursors)
 
-        if not per_channel_blocks:
-            return 0
-
-        body = "\n\n".join(per_channel_blocks)
-        wrapped = (
-            "<synapse-digest>\n"
-            "# Synapse — new mentions since last turn\n\n"
-            f"{body}\n"
-            "</synapse-digest>"
+        # Under the hook's context cap, without the agent's own posts (synapse_digest). In
+        # mentions-only mode every message came back as a mention, groups included.
+        wrapped = render_digest(
+            "Synapse — new mentions since last turn", per_channel, cfg.handle,
+            all_addressed=cfg.digest_mentions_only, mentions_only=cfg.digest_mentions_only,
         )
+        if not wrapped:
+            return 0
         _emit(wrapped)
         return 0
     except Exception:
@@ -201,4 +197,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    import oscompat
+    oscompat.utf8_stdio()
     raise SystemExit(main())

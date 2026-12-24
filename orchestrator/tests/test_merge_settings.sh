@@ -21,6 +21,15 @@ assert() { if [[ "$2" == "$3" ]]; then ok "$1"; else bad "$1 (got '$2', want '$3
 
 if ! command -v jq >/dev/null 2>&1; then echo "jq not installed"; exit 2; fi
 
+# As bootstrap.sh runs it in Git Bash: the pretend /opt paths reach jq unchanged, its files are
+# named as Windows names them, and its CRLF line ends are dropped.
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    FILTER="$(cygpath -m "$FILTER")"; TMP="$(cygpath -m "$TMP")"; HERE="$(cygpath -m "$HERE")"
+    jq() { (set -o pipefail; MSYS2_ARG_CONV_EXCL='*' command jq "$@" | tr -d '\r'); }
+    ;;
+esac
+
 # The fragment, already $ORCHESTRATOR_DIR-substituted (as bootstrap hands it to jq).
 cat > "$TMP/fragment.json" <<JSON
 {
@@ -212,6 +221,29 @@ for c in '~/tools/.venv/bin/python ~/tools/fleet/statusline.py' \
   else bad "look-alike merge failed for $c: $(cat "$TMP/elook")"; fi
 done
 
+echo "== a path in double quotes: the status line is still ours =="
+for q in '/home/josé/app/orchestrator' '/opt/my app(1)/orchestrator' '/opt/a\$b/orchestrator' 'C:/Users/José/orchestrator'; do
+  QSL="\"$q/.venv/bin/python\" \"$q/fleet/statusline.py\""
+  jq --arg sl "$QSL" '. + {statusLine: {type: "command", command: $sl, padding: 0}}' "$TMP/fragment.json" > "$TMP/frag_q.json"
+  mq() { jq --arg orch "$ORCH" --argjson fleet "$1" --slurpfile frag "$TMP/frag_q.json" -f "$FILTER" "$2"; }
+  if mq true "$TMP/sl_user.json" > "$TMP/q1.json" 2> "$TMP/eq" && mq true "$TMP/q1.json" > "$TMP/q2.json" 2>> "$TMP/eq" \
+     && mq false "$TMP/q2.json" > "$TMP/q3.json" 2>> "$TMP/eq"; then
+    assert "re-run doesn't wrap ourselves: $q" "$(jq -c .statusLine "$TMP/q2.json")" "$(jq -c .statusLine "$TMP/q1.json")"
+    assert "Fleet off gives the user's back: $q" "$(jq -cS .statusLine "$TMP/q3.json")" "$(jq -cS .statusLine "$TMP/sl_user.json")"
+  else bad "quoted-path merge failed for $q: $(cat "$TMP/eq")"; fi
+done
+c='"/a b/orchestrator/.venv/bin/python" "/c d/orchestrator/fleet/statusline.py"'
+jq -n --arg c "$c" '{statusLine: {type: "command", command: $c}}' > "$TMP/q4.json"
+assert "two different quoted dirs are the user's, and left alone" "$(merge_sl_off "$TMP/q4.json" | jq -r .statusLine.command)" "$c"
+
+echo "== hooks under another spelling of the same dir (the exact commands in \$ours, from lib/hook_commands.py) =="
+jq -n '{hooks: {Stop: [{matcher: "*", hooks: [{type: "command", command: "/link/.venv/bin/python /link/hooks/session_end.py"},
+  {type: "command", command: "/link/.venv/bin/python /home/user/mine.py"},
+  {type: "command", command: "/elsewhere/link/hooks/mine.py"}]}]}}' > "$TMP/spelled.json"
+echo '["/link/.venv/bin/python /link/hooks/session_end.py"]' > "$TMP/ours.json"
+assert "ours is replaced, the user's scripts are kept" "$(jq -c --arg orch "$ORCH" --slurpfile ours "$TMP/ours.json" --slurpfile frag "$TMP/fragment.json" \
+  -f "$FILTER" "$TMP/spelled.json" | jq -c '[.hooks.Stop[].hooks[].command]' | tr -d '\r')" "[\"/link/.venv/bin/python /home/user/mine.py\",\"/elsewhere/link/hooks/mine.py\",\"$ORCH/.venv/bin/python $ORCH/hooks/session_end.py\"]"
+
 echo "== the REAL settings.fragment.json, substituted as bootstrap does =="
 REAL="$HERE/../settings.fragment.json"
 sed "s|\$ORCHESTRATOR_DIR|$ORCH|g" "$REAL" > "$TMP/real_frag.json"
@@ -232,9 +264,43 @@ if merge_real_off "$TMP/r1.json" > "$TMP/r3.json" 2> "$TMP/er3" && merge_real_of
   assert "real fragment, Fleet turned off: the user's statusLine comes back exactly" \
     "$(jq -cS '.statusLine' "$TMP/r3.json")" "$(jq -cS '.statusLine' "$TMP/sl_user.json")"
   assert "real fragment, Fleet off from the start: no statusLine" "$(jq 'has("statusLine")' "$TMP/r4.json")" "false"
-  assert "real fragment, Fleet off: hooks still merged" \
-    "$(count_cmd "$TMP/r4.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py")" "1"
+  # SessionStart is registered once per page (--page k/7), each under the hook context cap.
+  for k in 1 2 3 4 5 6 7; do
+    assert "real fragment, Fleet off: SessionStart page $k/7 merged once" \
+      "$(count_cmd "$TMP/r4.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py --page $k/7")" "1"
+  done
+  # And once per auto-memory page (--auto-memory-page k/40): the cut-off lines of Claude Code's index.
+  for k in $(seq 1 40); do
+    assert "real fragment, Fleet off: auto-memory page $k/40 merged once" \
+      "$(count_cmd "$TMP/r4.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py --auto-memory-page $k/40")" "1"
+  done
+  assert "real fragment: 47 session_start.py entries in all (7 context + 40 auto-memory)" \
+    "$(jq --arg c "$ORCH/hooks/session_start.py " '[.hooks.SessionStart[].hooks[].command | select(contains($c))] | length' "$TMP/r4.json")" "47"
+
+  assert "real fragment: no unpaged SessionStart entry left" \
+    "$(count_cmd "$TMP/r4.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py")" "0"
 else bad "real fragment Fleet-off merge failed: $(cat "$TMP/er3")"; fi
+# An install from before the seventh page has --page k/6 entries: the merge replaces them, and
+# keeps a foreign SessionStart hook beside them.
+jq -n --arg orch "$ORCH" '{hooks: {SessionStart: [{matcher: "*", hooks: (
+    [range(1; 7) | {type: "command", command: "\($orch)/.venv/bin/python \($orch)/hooks/session_start.py --page \(.)/6"}]
+    + [{type: "command", command: "echo foreign-start"}])}]}}' > "$TMP/six_pages.json"
+if merge_real_off "$TMP/six_pages.json" > "$TMP/r5.json" 2> "$TMP/er5"; then
+  for k in 1 2 3 4 5 6; do
+    assert "upgrade from six pages: the old settings had --page $k/6 (so its removal is not vacuous)" \
+      "$(count_cmd "$TMP/six_pages.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py --page $k/6")" "1"
+    assert "upgrade from six pages: --page $k/6 removed" \
+      "$(count_cmd "$TMP/r5.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py --page $k/6")" "0"
+  done
+  for k in 1 2 3 4 5 6 7; do
+    assert "upgrade from six pages: --page $k/7 merged once" \
+      "$(count_cmd "$TMP/r5.json" "$ORCH/.venv/bin/python $ORCH/hooks/session_start.py --page $k/7")" "1"
+  done
+  assert "upgrade from six pages: all 40 auto-memory pages merged" \
+    "$(jq --arg c "$ORCH/hooks/session_start.py --auto-memory-page " '[.hooks.SessionStart[].hooks[].command | select(contains($c))] | length' "$TMP/r5.json")" "40"
+  assert "upgrade from six pages: the foreign SessionStart hook is kept" \
+    "$(count_cmd "$TMP/r5.json" "echo foreign-start")" "1"
+else bad "six-page upgrade merge failed: $(cat "$TMP/er5")"; fi
 assert "no fleet argument at all means off (an older bootstrap never installs it)" \
   "$(jq --arg orch "$ORCH" --slurpfile frag "$TMP/real_frag.json" -f "$FILTER" "$TMP/empty.json" | jq 'has("statusLine")')" "false"
 

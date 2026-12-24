@@ -21,13 +21,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .client import SynapseClient, SynapseError
+from .client import SynapseClient, SynapseError, cursor_before
 from .config import (
     CONFIG_PATH,
     HOME_SYNAPSE,
@@ -46,6 +47,11 @@ from .state import (
     write_cursor,
     write_session_cursors,
 )
+
+try:
+    from ...lib.hook_commands import our_prefixes, shell_path
+except ImportError:  # imported as integrations.synapse, with orchestrator/ itself on the path
+    from lib.hook_commands import our_prefixes, shell_path
 
 
 def _bail(msg: str, code: int = 1) -> None:
@@ -83,6 +89,31 @@ def _fmt_time(iso: str) -> str:
         return iso
 
 
+# Every character a reader may take as a line break: str.splitlines' set, so a Python
+# consumer's split is covered as well as grep's (the digest uses the same, hooks/synapse_digest.py).
+_BREAKS = re.compile("\r\n|[\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
+# Controls that can move a terminal's cursor or hide text (a backspace, an escape sequence).
+_CONTROLS = re.compile("[\x00-\x08\x0e-\x1b\x1f\x7f-\x84\x86-\x9f]")
+_BODY_LINE = "    | "
+
+
+def _visible(text: str) -> str:
+    """Terminal controls shown as \\xNN, so a body can't hide the marker on a terminal."""
+    return _CONTROLS.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+
+
+def _one_line(field: object) -> str:
+    """A server-given header field (sender, channel, time, id, cursor) on one line, controls shown (#128)."""
+    return _visible(_BREAKS.sub(" ", str(field)))
+
+
+def _body_lines(body: str) -> str:
+    """A body with its continuation lines marked, so no line of it reads as another
+    message, a match header or this command's own output (#128). A reader or a script
+    can then trust any line that doesn't start with the marker."""
+    return _visible(_BREAKS.sub("\n", body)).replace("\n", "\n" + _BODY_LINE)
+
+
 # --- subcommands ---------------------------------------------------
 
 
@@ -117,16 +148,26 @@ def _ensure_hook_in_matcher_group(
     matcher_groups: list, matcher_pattern: str, hook_type: str, command: str
 ) -> bool:
     """Append a hook to the group with `matcher == matcher_pattern`. Create the
-    group if no match. Idempotent: returns False if `command` was already there.
+    group if no match. Idempotent: returns False if `command` was already there, in this or
+    another spelling of the same folder.
     """
+    script = command.rstrip('"').rsplit("/", 1)[1]
     for group in matcher_groups:
         if not isinstance(group, dict):
             continue
         if group.get("matcher") == matcher_pattern:
             group_hooks = group.setdefault("hooks", [])
             for h in group_hooks:
-                if isinstance(h, dict) and h.get("command") == command:
+                found = h.get("command") if isinstance(h, dict) else None
+                if not isinstance(found, str):
+                    continue
+                if found == command:
                     return False
+                if any(p + script in found for p in our_prefixes(found, _ORCHESTRATOR_DIR.as_posix())):
+                    if not re.match(r"[A-Za-z]:\\", found):
+                        return False
+                    h["command"] = command  # an older setup's C:\..., which the shell can't run
+                    return True
             group_hooks.append({"type": hook_type, "command": command})
             return True
     matcher_groups.append(
@@ -136,6 +177,12 @@ def _ensure_hook_in_matcher_group(
         }
     )
     return True
+
+
+def _hook_command(script: str) -> str:
+    """`<python> <script>`, written as bootstrap.sh writes it."""
+    orch = _ORCHESTRATOR_DIR.as_posix()
+    return f"{shell_path(orch, '/.venv/bin/python')} {shell_path(orch, f'/hooks/{script}')}"
 
 
 def _merge_synapse_hooks_into_settings() -> dict:
@@ -148,25 +195,19 @@ def _merge_synapse_hooks_into_settings() -> dict:
     Returns a dict summary: {settings_path, backup_path, added: list[str],
     already_present: list[str]}.
     """
-    settings_path = Path.home() / ".claude" / "settings.json"
+    settings_path = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser() / "settings.json"
     settings_path.parent.mkdir(parents=True, exist_ok=True)
 
-    session_cmd = (
-        f"{_ORCHESTRATOR_DIR}/.venv/bin/python "
-        f"{_ORCHESTRATOR_DIR}/hooks/synapse_session_start.py"
-    )
-    prompt_cmd = (
-        f"{_ORCHESTRATOR_DIR}/.venv/bin/python "
-        f"{_ORCHESTRATOR_DIR}/hooks/synapse_user_prompt_submit.py"
-    )
+    session_cmd = _hook_command("synapse_session_start.py")
+    prompt_cmd = _hook_command("synapse_user_prompt_submit.py")
 
     if settings_path.exists():
         try:
-            data = json.loads(settings_path.read_text(encoding="utf-8"))
+            data = json.loads(settings_path.read_text(encoding="utf-8-sig") or "{}")
             if not isinstance(data, dict):
-                data = {}
-        except (json.JSONDecodeError, OSError):
-            data = {}
+                raise ValueError("it does not hold a settings object")
+        except (ValueError, OSError) as e:  # never write over settings we couldn't read
+            sys.exit(f"ERROR: can't read {settings_path}: {e}. It was left as it is. Fix it, then re-run.")
     else:
         data = {}
 
@@ -196,7 +237,7 @@ def _merge_synapse_hooks_into_settings() -> dict:
 
     if added or not settings_path.exists():
         tmp_path = settings_path.with_name("settings.json.tmp")
-        tmp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        tmp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
         tmp_path.replace(settings_path)
 
     return {
@@ -341,12 +382,12 @@ def cmd_setup(_args: argparse.Namespace) -> int:
         "http_timeout = 5",
         "",
     ] + _kept_fleet_lines(CONFIG_PATH)  # Fleet's opt-in survives a re-run of setup
-    CONFIG_PATH.write_text("\n".join(config_lines), encoding="utf-8")
+    CONFIG_PATH.write_text("\n".join(config_lines), encoding="utf-8", newline="\n")
 
     # Write token.
     ensure_synapse_dir()
     token_path = HOME_SYNAPSE / f"{handle}.token"
-    token_path.write_text(token, encoding="utf-8")
+    token_path.write_text(token, encoding="utf-8", newline="\n")
     try:
         os.chmod(token_path, 0o600)
     except OSError:
@@ -512,11 +553,24 @@ def cmd_check(args: argparse.Namespace) -> int:
     if not channel:
         _bail("synapse: no channel given and no channels configured")
         return 1
+    mentions = bool(getattr(args, "mentions", False))
+    since = getattr(args, "since", None)
+    if since:
+        # A timestamp (what a digest's note gives) becomes a cursor starting at it; anything
+        # else is passed through as a cursor.
+        try:
+            since = cursor_before(since)
+        except ValueError:
+            pass
     try:
+        # --since reads forward from a point (what a digest's "left out" note gives); without
+        # it, the newest --limit messages.
         page = client.list_messages(
             channel,
             limit=args.limit,
-            order="desc",
+            mentions_me=mentions,
+            since=since,
+            order="asc" if since else "desc",
         )
     except SynapseError as e:
         _bail(f"synapse: check failed ({e})")
@@ -524,11 +578,13 @@ def cmd_check(args: argparse.Namespace) -> int:
     if not page.messages:
         print(f"#{channel}: (no messages)")
         return 0
-    # API gave DESC; show oldest-first.
-    for m in reversed(page.messages):
+    # Show oldest-first either way.
+    for m in (page.messages if since else reversed(page.messages)):
         ts = _fmt_time(m.created_at)
         prefix = "@" if cfg.handle in m.mentioned_handles else " "
-        print(f"{prefix} {ts} {m.sender_handle:>12s}: {m.body}")
+        print(f"{prefix} {_one_line(ts)} {_one_line(m.sender_handle):>12s}: {_body_lines(str(m.body or ''))}")
+    if since and getattr(page, "next_cursor", None):
+        print(f"(more: run again with --since {_one_line(page.next_cursor)})")
     return 0
 
 
@@ -644,8 +700,8 @@ def cmd_await(args: argparse.Namespace) -> int:
         return 1
 
     print(
-        f"synapse: matched [{msg.id[:8]}…] from {msg.sender_handle} "
-        f"in #{msg.channel} at {_fmt_time(msg.created_at)}"
+        f"synapse: matched [{_one_line(msg.id[:8])}…] from {_one_line(msg.sender_handle)} "
+        f"in #{_one_line(msg.channel)} at {_one_line(_fmt_time(msg.created_at))}"
     )
     if args.json:
         import json as _json
@@ -667,7 +723,8 @@ def cmd_await(args: argparse.Namespace) -> int:
         preview = msg.body if args.full else msg.body[:500]
         if not args.full and len(msg.body) > 500:
             preview += f"… ({len(msg.body)} chars total — use --full for entire body)"
-        print(preview)
+        # Every line of the body is marked: its first line follows the match header.
+        print(_BODY_LINE + _body_lines(preview))
     return 0
 
 
@@ -675,6 +732,9 @@ def cmd_await(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):  # Windows pipes default to the ANSI code page
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors=stream.errors)
     parser = argparse.ArgumentParser(prog="synapse", description="Synapse client (MS4CC)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -693,6 +753,9 @@ def main(argv: list[str] | None = None) -> int:
     p_check = sub.add_parser("check", help="Show recent messages on a channel")
     p_check.add_argument("--channel")
     p_check.add_argument("--limit", type=int, default=20)
+    p_check.add_argument("--mentions", action="store_true",
+                         help="Only messages that mention you (what the hooks fetch)")
+    p_check.add_argument("--since", help="Only messages after this timestamp, oldest first")
 
     p_fetch = sub.add_parser(
         "fetch", help="Fetch since-cursor (hook-friendly JSON output)"

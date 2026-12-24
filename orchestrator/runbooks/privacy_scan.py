@@ -137,7 +137,7 @@ def load_local_terms() -> list[str]:
 def tracked_files(staged_only: bool) -> list[str]:
     cmd = (["git", "diff", "--cached", "--name-only", "--diff-filter=ACM"]
            if staged_only else ["git", "ls-files"])
-    out = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True).stdout
+    out = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8").stdout
     return [ln for ln in out.splitlines() if ln.strip()]
 
 
@@ -263,4 +263,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+    import oscompat
+    oscompat.utf8_stdio()
     sys.exit(main())

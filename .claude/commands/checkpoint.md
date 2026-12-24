@@ -142,9 +142,14 @@ What this does:
 
 Why `CAIRN_CHECKPOINT_MODE=1`: this is the ONLY mode that embeds. The per-turn Stop hook and the intra-session watchdog archive only (no embed) — `/checkpoint` is where transcript vectorization + memory reindex actually happen. Checkpoint mode also skips the `hits` increment (the per-turn Stop hook is the canonical source of those, so we don't double-count).
 
-Why `< /dev/null`: the Stop hook normally reads JSON from stdin (session_id + cwd). When invoked manually it falls back to mtime-finding the most recent JSONL in the project dir, which is the right behavior for /checkpoint.
+Why `< /dev/null`: the Stop hook normally reads JSON from stdin (session_id + cwd). When invoked manually it falls back to mtime-finding the most recent JSONL in the project dir, which is the right behavior for /checkpoint. It also looks in the folders above the project, up to but not including your home folder. If none of them has a session, it fails and says to pass `--cwd` or `--session-id`; it never takes another project's.
 
-Verify: the script ALWAYS prints a `[checkpoint] OK …` summary line to stderr on success (archived file, transcript chunks added, memory files re-embedded, vector health, duration) and exits non-zero on failure (`[checkpoint] DEGRADED … VECTOR STACK UNAVAILABLE`, or `[session_end] FAILED — no session JSONL found`). **No output at all = the run failed before reaching the summary** — do NOT claim the checkpoint done; surface it to the user. Optional flags for unusual contexts: `--session-id <uuid>` and `--cwd <project-root>` (by default the script self-locates via its own install root, so running from the wrong directory is no longer a silent no-op).
+Verify: the script ALWAYS prints a `[checkpoint] OK …` summary line to stderr on success (archived file, transcript chunks added, memory files re-embedded, vector health, duration) and exits non-zero on failure, with one of two lines. Neither is ever OK:
+
+- `[session_end] FAILED — …`: **nothing was archived**, because the session's transcript wasn't found. Pass `--cwd` or `--session-id`, as the line says.
+- `[checkpoint] DEGRADED … NOT INDEXED: <what and why>`: the transcript **was archived**, but some vectors weren't stored, so that part can't be recalled yet. Fix the cause and run step 7 again.
+
+**No output at all = the run failed before reaching the summary** — do NOT claim the checkpoint done; surface it to the user. Optional flags for unusual contexts: `--session-id <uuid>` and `--cwd <project-root>`, which is final: if that project has no session, the run fails (by default the script self-locates via its own install root, so running from the wrong directory is no longer a silent no-op).
 
 **This step is never skipped.** Even if steps 2-5 had nothing to confirm, step 7 still runs. /checkpoint without step 7 is not a checkpoint.
 

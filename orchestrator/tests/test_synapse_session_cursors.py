@@ -108,7 +108,7 @@ def main() -> int:
               and fetch(cfg, newer, advance=True, session_id="sessB") == newer[2:])
         check("the shared cursor was never written", not cfg.cursor_path.exists())
         check("each session has its own 0600 file",
-              all(stat.S_IMODE((Path(tmp) / f"me.cursor.{s}.json").stat().st_mode) == 0o600 for s in ("sessA", "sessB")))
+              all(os.name == "nt" and (Path(tmp) / f"me.cursor.{s}.json").exists() or stat.S_IMODE((Path(tmp) / f"me.cursor.{s}.json").stat().st_mode) == 0o600 for s in ("sessA", "sessB")))
 
         print("read-only unless --advance-cursor")
         before = sorted(os.listdir(tmp))
@@ -294,6 +294,9 @@ def main() -> int:
         spec2 = importlib.util.spec_from_file_location("start_hook", ROOT / "orchestrator" / "hooks" / "synapse_session_start.py")
         start_hook = importlib.util.module_from_spec(spec2)
         spec2.loader.exec_module(start_hook)
+        # These checks are about cursors; their fixed 2026-01-01 stamps would fall outside the
+        # startup digest's age limit, which test_synapse_digest.py covers on its own.
+        start_hook.SESSION_START_MAX_AGE_SECONDS = None
         live = ["2026-01-01T00:00:01"]
 
         class LiveClient(FakeClient):

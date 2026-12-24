@@ -17,10 +17,17 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+# Found even when Python leaves the script's own folder off its path (PYTHONSAFEPATH, `python -P`).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import oscompat  # noqa: E402
+from textclean import read_user_text  # noqa: E402
+from claude_dirs import config_dir, newest_transcript, project_dir_names  # noqa: E402
 
 HOOK_FILE = Path(__file__).resolve()
 ORCHESTRATOR_DIR = HOOK_FILE.parent.parent
@@ -113,6 +120,34 @@ REARM_RATIO = float(os.environ.get("CAIRN_COMPACT_REARM", "0.5"))
 HANDOFF_PATH = ORCHESTRATOR_DIR / "transcripts" / ".handoff.md"
 HANDOFF_STATE_FILE = ORCHESTRATOR_DIR / "transcripts" / ".handoff_state.json"
 
+# A slash command and its arguments when every word is itself a command: "/loop /synapse-watch",
+# "/checkpoint". Free text after the command ("/loop 5m check the deploy") is a request, not this.
+_BARE_COMMANDS = re.compile(r"/[\w:.-]+(?:\s+/[\w:.-]+)*")
+# One or more task notices and nothing else. A person's text after a notice keeps the prompt.
+# The inner token cannot cross a closing tag, so a run of notices followed by a person's
+# words fails in linear time, not 2^n (a lazy .*? here backtracked past 60 s at ~28 notices).
+_NOTICES_ONLY = re.compile(
+    r"(?:<task-notification>(?:(?!</task-notification>).)*</task-notification>\s*)+", re.S)
+
+
+def harness_event_kind(prompt: str) -> str | None:
+    """"notice" or "command" when the prompt is the harness speaking, not someone talking to
+    the agent: one or more background-task notices, or a bare slash-command re-entry. None
+    otherwise. Recall on these surfaced old notices of the same kind. Measured on Hearth's
+    store, 2026-11-16 to 12-13: 73% of recall queries were task notifications, and 9,892 of
+    the 9,922 transcript chunks they injected were themselves notification text."""
+    s = prompt.strip().strip("\ufeff\u200b").strip()
+    if _NOTICES_ONLY.fullmatch(s):
+        return "notice"
+    if _BARE_COMMANDS.fullmatch(s):
+        return "command"
+    return None
+
+
+def is_harness_event(prompt: str) -> bool:
+    return harness_event_kind(prompt) is not None
+
+
 def read_hook_input() -> dict:
     try:
         if sys.stdin.isatty():
@@ -157,7 +192,7 @@ def _frontmatter_for(path_str, parser):
     try:
         if not path_str:
             return {}
-        fm, _ = parser(Path(path_str).read_text())
+        fm, _ = parser(read_user_text(Path(path_str)))
         return fm or {}
     except Exception:
         return {}
@@ -180,7 +215,7 @@ def _fork_session_end(hook_input: dict) -> None:
     """Spawn session_end.py as a detached background process in watchdog mode.
 
     Returns immediately; we do not wait for completion. The subprocess inherits
-    no controlling terminal (start_new_session) so it survives `/exit`.
+    no controlling terminal (oscompat.detached) so it survives `/exit`.
     """
     if not SESSION_END_HOOK.exists():
         return
@@ -200,7 +235,7 @@ def _fork_session_end(hook_input: dict) -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=env,
-            start_new_session=True,
+            **oscompat.detached(),
         )
     except Exception as e:
         print(f"[user_prompt_submit] watchdog fork failed ({e})", file=sys.stderr)
@@ -234,7 +269,7 @@ def maybe_run_watchdog(hook_input: dict) -> None:
         state: dict = {}
         if WATCHDOG_STATE_FILE.exists():
             try:
-                state = json.loads(WATCHDOG_STATE_FILE.read_text())
+                state = json.loads(WATCHDOG_STATE_FILE.read_text(encoding="utf-8"))
                 if not isinstance(state, dict):
                     state = {}
             except Exception:
@@ -249,7 +284,7 @@ def maybe_run_watchdog(hook_input: dict) -> None:
             state[session_id] = count
 
         try:
-            WATCHDOG_STATE_FILE.write_text(json.dumps(state))
+            WATCHDOG_STATE_FILE.write_text(json.dumps(state), encoding="utf-8", newline="\n")
         except Exception as e:
             print(f"[user_prompt_submit] watchdog state write failed ({e})", file=sys.stderr)
     except Exception as e:
@@ -265,13 +300,8 @@ def _resolve_transcript_path(hook_input: dict) -> Path | None:
     if tp and Path(tp).exists():
         return Path(tp)
     cwd = hook_input.get("cwd") or os.getcwd()
-    escaped = "-" + str(cwd).strip("/").replace("/", "-")
-    projdir = Path.home() / ".claude" / "projects" / escaped
-    if projdir.is_dir():
-        jsonls = sorted(projdir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if jsonls:
-            return jsonls[0]
-    return None
+    projects = config_dir() / "projects"
+    return next((t for n in project_dir_names(cwd) if (t := newest_transcript(projects / n, cwd))), None)
 
 
 _USAGE_TAIL_BYTES = 4_000_000  # last usage record lives at EOF; don't scan the whole growing transcript
@@ -358,7 +388,7 @@ def maybe_handoff_directive(hook_input: dict) -> str | None:
         state: dict = {}
         if HANDOFF_STATE_FILE.exists():
             try:
-                state = json.loads(HANDOFF_STATE_FILE.read_text())
+                state = json.loads(HANDOFF_STATE_FILE.read_text(encoding="utf-8"))
                 if not isinstance(state, dict):
                     state = {}
             except Exception:
@@ -369,7 +399,7 @@ def maybe_handoff_directive(hook_input: dict) -> str | None:
         def _save():
             try:
                 HANDOFF_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-                HANDOFF_STATE_FILE.write_text(json.dumps(state))
+                HANDOFF_STATE_FILE.write_text(json.dumps(state), encoding="utf-8", newline="\n")
             except Exception as e:
                 print(f"[user_prompt_submit] handoff state write failed ({e})", file=sys.stderr)
 
@@ -415,6 +445,17 @@ def main():
     # No prompt to work with, or too short to be worth embedding.
     if not prompt or len(prompt) < 8:
         return  # no output = no injection
+
+    # The harness speaking (a task notice, a bare /loop re-entry): nothing to recall for.
+    # One line per skip, without the prompt, so wrong skips can be counted.
+    kind = harness_event_kind(prompt)
+    if kind:
+        try:
+            import recall_usage
+            recall_usage.log_skip(kind)
+        except Exception:
+            pass
+        return
 
     # Vector store must exist
     if not DB_PATH.exists():
@@ -571,4 +612,5 @@ def main():
     print(json.dumps(output))
 
 if __name__ == "__main__":
+    oscompat.utf8_stdio()
     main()

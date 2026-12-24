@@ -35,6 +35,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from claude_dirs import config_dir, find_transcript, project_dir_names
+from textclean import read_user_text
+from transcript_mirror import mirror
+
 # Compute paths relative to this script's location.
 HOOK_FILE = Path(__file__).resolve()
 ORCHESTRATOR_DIR = HOOK_FILE.parent.parent
@@ -44,7 +48,7 @@ DB_PATH = ORCHESTRATOR_DIR / "vectors.db"
 
 # Where Claude Code stores session JSONLs.
 # Format: ~/.claude/projects/-<escaped-cwd>/<session-uuid>.jsonl
-CLAUDE_PROJECTS_DIR = Path.home() / ".claude" / "projects"
+CLAUDE_PROJECTS_DIR = config_dir() / "projects"
 
 # When invoked by the intra-session watchdog (from user_prompt_submit.py), we
 # archive only and must NOT auto-increment memory hit counters — the per-turn
@@ -75,31 +79,38 @@ def read_hook_input() -> dict:
     except Exception:
         return {}
 
+def requested_session_id(hook_input: dict, args: argparse.Namespace | None = None) -> str | None:
+    """The session that was asked for by id: --session-id, then the hook's stdin JSON."""
+    session_id = (args.session_id if args else None) or \
+        hook_input.get("session_id") or hook_input.get("sessionId")
+    sess = hook_input.get("session")
+    if not session_id and isinstance(sess, dict):
+        session_id = sess.get("id")
+    return session_id
+
 def resolve_session_path(hook_input: dict, args: argparse.Namespace | None = None) -> Path | None:
     """Figure out which JSONL file corresponds to this session.
 
     Resolution order for the session id: --session-id flag → hook stdin JSON.
-    Resolution order for the project dir: --cwd flag → hook stdin JSON →
-    process cwd → the install root derived from THIS SCRIPT's location
-    (orchestrator/..). The last one kills the wrong-cwd failure class: a
-    /checkpoint step 7 (or any manual invocation) run from some other
-    directory used to look in the wrong ~/.claude/projects/<escaped> dir and
-    silently find nothing (Hearth, #devops 2026-06-10).
+    Resolution order for the project dir: --cwd flag, which is final (it says
+    which project is meant); without it, hook stdin JSON → process cwd → the
+    install root derived from THIS SCRIPT's location (orchestrator/..). The
+    last one kills the wrong-cwd failure class: a /checkpoint step 7 (or any
+    manual invocation) run from some other directory used to look in the wrong
+    ~/.claude/projects/<escaped> dir and silently find nothing (Hearth,
+    #devops 2026-06-10).
     """
-    session_id = (args.session_id if args else None) or \
-        hook_input.get("session_id") or hook_input.get("sessionId")
-    if not session_id:
-        sess = hook_input.get("session")
-        if isinstance(sess, dict):
-            session_id = sess.get("id")
+    session_id = requested_session_id(hook_input, args)
 
     cwd_candidates = []
     if args and args.cwd:
-        cwd_candidates.append(args.cwd)
-    if hook_input.get("cwd"):
-        cwd_candidates.append(hook_input["cwd"])
-    cwd_candidates.append(os.getcwd())
-    cwd_candidates.append(str(ORCHESTRATOR_DIR.parent))  # script-relative install root
+        # As given and with links resolved: two spellings of the one project it names.
+        cwd_candidates += dict.fromkeys((os.path.abspath(args.cwd), os.path.realpath(args.cwd)))
+    else:
+        if hook_input.get("cwd"):
+            cwd_candidates.append(hook_input["cwd"])
+        cwd_candidates.append(os.getcwd())
+        cwd_candidates.append(str(ORCHESTRATOR_DIR.parent))  # script-relative install root
 
     # ---- Pass 1: a KNOWN session id is authoritative. -------------------
     # Try the derivable project dirs first, then every project dir. A session
@@ -109,9 +120,10 @@ def resolve_session_path(hook_input: dict, args: argparse.Namespace | None = Non
     # a DIFFERENT session's transcript and archives it while reporting success.
     if session_id:
         for cwd in cwd_candidates:
-            candidate = CLAUDE_PROJECTS_DIR / cwd.replace("/", "-") / f"{session_id}.jsonl"
-            if candidate.exists():
-                return candidate
+            for name in project_dir_names(cwd):
+                candidate = CLAUDE_PROJECTS_DIR / name / f"{session_id}.jsonl"
+                if candidate.exists():
+                    return candidate
 
         # Global scan by exact uuid across ~/.claude/projects/*/ .
         if CLAUDE_PROJECTS_DIR.exists():
@@ -130,57 +142,11 @@ def resolve_session_path(hook_input: dict, args: argparse.Namespace | None = Non
         return None
 
     # ---- Pass 2: no session id (manual invocation, e.g. /checkpoint). ---
-    # Most recent .jsonl in the first candidate project dir that has one.
-    for cwd in cwd_candidates:
-        project_dir = CLAUDE_PROJECTS_DIR / cwd.replace("/", "-")
-        if project_dir.exists():
-            jsonls = sorted(project_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-            if jsonls:
-                return jsonls[0]
-
-    # ---- Pass 3: ANCESTOR project dirs, before any global guess. -----------
-    # Claude Code keys the project dir on the directory the session was LAUNCHED
-    # from, not the project being worked in. Launching from $HOME and working in
-    # ~/Projects/<repo> puts every transcript under `-Users-<user>/` while
-    # `-Users-<user>-Projects-<repo>/` exists holding nothing.
-    #
-    # So the launch dir is usually an ANCESTOR of the working dir, which makes
-    # this a derivation rather than a guess: walk each candidate's parents and
-    # look there. Observed live 2026-08-26 -- /checkpoint step 7 (invoked with
-    # `< /dev/null`, hence no session id) failed outright while a 611 MB
-    # transcript sat under the parent dir.
-    seen: set[Path] = set()
-    for cwd in cwd_candidates:
-        for ancestor in Path(cwd).parents:
-            project_dir = CLAUDE_PROJECTS_DIR / str(ancestor).replace("/", "-")
-            if project_dir in seen or not project_dir.exists():
-                continue
-            seen.add(project_dir)
-            jsonls = sorted(project_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-            if jsonls:
-                return jsonls[0]
-
-    # ---- Pass 4: global most-recent. A GUESS, and it says so. --------------
-    # Only reached when no candidate dir and no ancestor dir holds a transcript.
-    # Deliberately NOT silent: this can return another project's session, which
-    # is the failure mode that makes "most recent anywhere" dangerous -- with
-    # several project dirs holding zero transcripts, "most recent anywhere"
-    # resolves to whatever unrelated project was touched last. The caller prints
-    # what it archived, and this warns, so the guess is visible on two channels.
-    if CLAUDE_PROJECTS_DIR.exists():
-        jsonls = sorted(
-            CLAUDE_PROJECTS_DIR.glob("*/*.jsonl"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if jsonls:
-            print(f"[session_end] WARNING — no transcript under any candidate or ancestor project "
-                  f"dir; falling back to the most recently modified transcript ANYWHERE: "
-                  f"{jsonls[0].parent.name}/{jsonls[0].name}. This may belong to a different "
-                  f"project. Pass --session-id/--cwd to resolve exactly.", file=sys.stderr)
-            return jsonls[0]
-
-    return None
+    # The newest transcript of the first candidate that has one, then of the folders above
+    # them and below $HOME. A session launched from $HOME itself has to be named, with --cwd
+    # or --session-id. The newest transcript of ANY project used to be the last resort, which
+    # archived and embedded another project's session (#184).
+    return find_transcript(CLAUDE_PROJECTS_DIR, cwd_candidates)
 
 # ---------------------------------------------------------------------------
 # Archive
@@ -213,15 +179,10 @@ def archive_transcript(session_jsonl: Path) -> Path | None:
     uuid = session_jsonl.stem  # the session UUID (Claude Code's stable per-session name)
     archived_path = TRANSCRIPTS_DIR / f"{uuid}.jsonl"
 
-    # Copy only if the archive is older or missing (newer session data in source).
-    if archived_path.exists():
-        src_mtime = session_jsonl.stat().st_mtime
-        dst_mtime = archived_path.stat().st_mtime
-        if dst_mtime >= src_mtime:
-            return archived_path, False
-
-    shutil.copy2(session_jsonl, archived_path)
-    return archived_path, True
+    # Append only the bytes past the archive's end; a full copy only when the archive
+    # is not a prefix of the live file. Copying the whole file every turn end rewrote
+    # ~2.3 GB per turn on a long session (2026-12-12).
+    return archived_path, mirror(session_jsonl, archived_path)
 
 # ---------------------------------------------------------------------------
 # Vectorize
@@ -245,21 +206,28 @@ def vectorize_transcript(archived_path: Path) -> dict:
         print(f"[session_end] Vector stack unavailable ({e}); skipping vectorization.", file=sys.stderr)
         return result
 
-    store = VectorStore(DB_PATH)
-    store.init_schema()
     try:
         embedder = Embedder()
     except Exception as e:
         print(f"[session_end] Embedder not available ({e}); skipping vectorization.", file=sys.stderr)
         return result
 
-    idx = Indexer(store, embedder, verbose=False)
+    store = VectorStore(DB_PATH)
     try:
-        result["chunks"] = idx.index_transcript(archived_path)
+        store.init_schema()
+        # index_transcript returns 0 for a missing file, which reads as "nothing new".
+        if not archived_path.exists():
+            raise FileNotFoundError(f"archive is missing: {archived_path}")
+        result["chunks"] = Indexer(store, embedder, verbose=False).index_transcript(archived_path)
     except Exception as e:
         print(f"[session_end] Failed to index transcript: {e}", file=sys.stderr)
         result["chunks"] = 0
-        result["error"] = str(e)[:200]
+        result["error"] = (str(e) or type(e).__name__)[:200]
+    finally:
+        # Closing discards a transaction a failed upsert left open. Without it
+        # this connection kept the write lock and the memory reindex that
+        # follows failed with "database is locked" (2026-12-12).
+        store.close()
     result["truncated"] = embedder.stats.get("truncated", 0)
     result["failed"] = embedder.stats.get("failed", 0)
     return result
@@ -278,12 +246,9 @@ VOLATILE_FM_KEYS = ("hits:", "last_applied:", "prevented:")
 STATE_PATH = ORCHESTRATOR_DIR / ".memory-index-state.json"
 
 
-def _memory_body_hash(path: Path) -> str | None:
+def _memory_body_hash(path: Path) -> str:
     """Hash the file with volatile frontmatter counter lines stripped."""
-    try:
-        text = path.read_text()
-    except Exception:
-        return None
+    text = read_user_text(path)
     m = re.match(r"---\n(.*?)\n---\n(.*)", text, re.DOTALL)
     if m:
         fm = "\n".join(
@@ -296,7 +261,7 @@ def _memory_body_hash(path: Path) -> str | None:
 
 def _load_index_state() -> dict:
     try:
-        return json.loads(STATE_PATH.read_text())
+        return json.loads(STATE_PATH.read_text(encoding="utf-8"))
     except Exception:
         return {}
 
@@ -304,13 +269,13 @@ def _load_index_state() -> dict:
 def _save_index_state(state: dict) -> None:
     try:
         tmp = STATE_PATH.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(state, indent=0, sort_keys=True))
+        tmp.write_text(json.dumps(state, indent=0, sort_keys=True), encoding="utf-8", newline="\n")
         tmp.replace(STATE_PATH)
     except Exception as e:
         print(f"[session_end] Could not save memory-index state: {e}", file=sys.stderr)
 
 
-def reindex_changed_memory() -> tuple[int, int, int, int]:
+def reindex_changed_memory() -> tuple[int, int, int, int, list[str]]:
     """Re-index memory files whose CONTENT changed since their stored chunks.
 
     Change detection is a body hash that ignores the volatile frontmatter
@@ -321,12 +286,12 @@ def reindex_changed_memory() -> tuple[int, int, int, int]:
     rule, so files already considered indexed adopt their hash WITHOUT a
     one-time full re-embed.
 
-    Returns (files_reindexed, chunks_added, truncated, failed). truncated/
-    failed surface lossy embeds so an oversized memory file can't fail
-    silently.
+    Returns (files_reindexed, chunks_added, truncated, failed, errors).
+    truncated/failed surface lossy embeds so an oversized memory file can't
+    fail silently. errors has one line for each thing that was not indexed.
     """
     if not MEMORY_DIR.exists():
-        return 0, 0, 0, 0
+        return 0, 0, 0, 0, []
 
     try:
         from embedder import Embedder
@@ -334,77 +299,90 @@ def reindex_changed_memory() -> tuple[int, int, int, int]:
         from vectorstore import VectorStore
     except Exception as e:
         print(f"[session_end] Vector stack unavailable ({e}); skipping memory reindex.", file=sys.stderr)
-        return 0, 0, 0, 0
+        return 0, 0, 0, 0, [f"memory not indexed: {e}"]
 
+    errors: list[str] = []
     store = VectorStore(DB_PATH)
-    store.init_schema()
     try:
-        embedder = Embedder()
-    except Exception as e:
-        print(f"[session_end] Embedder not available ({e}); skipping memory reindex.", file=sys.stderr)
-        return 0, 0, 0, 0
-
-    # Build {source_path: max(last_seen_at)} for memory chunks already in store.
-    stored: dict[str, int] = {}
-    try:
-        import sqlite3
-        conn = sqlite3.connect(DB_PATH)
-        cur = conn.execute(
-            "SELECT source_path, MAX(last_seen_at) FROM chunks "
-            "WHERE source_type='memory' GROUP BY source_path"
-        )
-        for path, ts in cur.fetchall():
-            stored[path] = int(ts or 0)
-        conn.close()
-    except Exception as e:
-        print(f"[session_end] Could not query vector store ({e}); skipping memory reindex.", file=sys.stderr)
-        return 0, 0, 0, 0
-
-    idx = Indexer(store, embedder, verbose=False)
-    state = _load_index_state()
-    files_reindexed = 0
-    chunks_added = 0
-    for p in sorted(MEMORY_DIR.glob("*.md")):
-        body_hash = _memory_body_hash(p)
-        if body_hash is None:
-            continue
-        key = str(p)
-        if state.get(key) == body_hash:
-            continue  # counters may have bumped, but the content is unchanged
-
-        if key not in state:
-            # No hash recorded yet. Seed from the legacy mtime rule: if the
-            # store already considers this file indexed, adopt the hash
-            # without re-embedding (keeps the sidecar upgrade free).
-            try:
-                mtime = int(p.stat().st_mtime)
-            except Exception:
-                continue
-            last_seen = stored.get(key, 0)
-            if mtime <= last_seen + 2:
-                state[key] = body_hash
-                continue
-
         try:
-            n = idx.index_memory_file(p)
-            state[key] = body_hash
-            if n > 0:
-                files_reindexed += 1
-                chunks_added += n
+            store.init_schema()
         except Exception as e:
-            print(f"[session_end] Failed to re-index {p.name}: {e}", file=sys.stderr)
+            print(f"[session_end] Could not open the vector store ({e}); skipping memory reindex.", file=sys.stderr)
+            return 0, 0, 0, 0, [f"memory not indexed: {e}"]
+        try:
+            embedder = Embedder()
+        except Exception as e:
+            print(f"[session_end] Embedder not available ({e}); skipping memory reindex.", file=sys.stderr)
+            return 0, 0, 0, 0, [f"memory not indexed: {e}"]
 
-    # Drop state entries for deleted memory files.
-    live = {str(p) for p in MEMORY_DIR.glob("*.md")}
-    state = {k: v for k, v in state.items() if k in live}
-    _save_index_state(state)
+        # Build {source_path: max(last_seen_at)} for memory chunks already in store.
+        stored: dict[str, int] = {}
+        try:
+            import sqlite3
+            conn = sqlite3.connect(DB_PATH)
+            cur = conn.execute(
+                "SELECT source_path, MAX(last_seen_at) FROM chunks "
+                "WHERE source_type='memory' GROUP BY source_path"
+            )
+            for path, ts in cur.fetchall():
+                stored[path] = int(ts or 0)
+            conn.close()
+        except Exception as e:
+            print(f"[session_end] Could not query vector store ({e}); skipping memory reindex.", file=sys.stderr)
+            return 0, 0, 0, 0, [f"memory not indexed: {e}"]
 
-    return (
-        files_reindexed,
-        chunks_added,
-        embedder.stats.get("truncated", 0),
-        embedder.stats.get("failed", 0),
-    )
+        idx = Indexer(store, embedder, verbose=False)
+        state = _load_index_state()
+        files_reindexed = 0
+        chunks_added = 0
+        for p in sorted(MEMORY_DIR.glob("*.md")):
+            try:
+                body_hash = _memory_body_hash(p)
+            except Exception as e:
+                errors.append(f"{p.name}: could not be read ({(str(e) or type(e).__name__)[:200]})")
+                continue
+            key = str(p)
+            if state.get(key) == body_hash:
+                continue  # counters may have bumped, but the content is unchanged
+
+            if key not in state:
+                # No hash recorded yet. Seed from the legacy mtime rule: if the
+                # store already considers this file indexed, adopt the hash
+                # without re-embedding (keeps the sidecar upgrade free).
+                try:
+                    mtime = int(p.stat().st_mtime)
+                except Exception:
+                    continue
+                last_seen = stored.get(key, 0)
+                if mtime <= last_seen + 2:
+                    state[key] = body_hash
+                    continue
+
+            try:
+                n = idx.index_memory_file(p)
+                state[key] = body_hash
+                if n > 0:
+                    files_reindexed += 1
+                    chunks_added += n
+            except Exception as e:
+                print(f"[session_end] Failed to re-index {p.name}: {e}", file=sys.stderr)
+                errors.append(f"{p.name}: {(str(e) or type(e).__name__)[:200]}")
+
+        # Drop state entries for deleted memory files.
+        live = {str(p) for p in MEMORY_DIR.glob("*.md")}
+        state = {k: v for k, v in state.items() if k in live}
+        _save_index_state(state)
+
+        return (
+            files_reindexed,
+            chunks_added,
+            embedder.stats.get("truncated", 0),
+            embedder.stats.get("failed", 0),
+            errors,
+        )
+    finally:
+        # Close on every path, so a failed write can never keep the lock (2026-12-12).
+        store.close()
 
 # ---------------------------------------------------------------------------
 # Auto-increment hits based on memory filenames appearing in the transcript
@@ -571,7 +549,7 @@ def _bump_memory_hits(path: Path, today: str) -> bool:
     Returns True if the file was modified.
     """
     try:
-        text = path.read_text()
+        text = read_user_text(path)
     except Exception:
         return False
     if not text.startswith("---\n"):
@@ -608,10 +586,33 @@ def _bump_memory_hits(path: Path, today: str) -> bool:
     new_fm = "\n".join(new_lines)
     new_text = f"---\n{new_fm}\n---\n{body}"
     try:
-        path.write_text(new_text)
+        path.write_text(new_text, encoding="utf-8", newline="\n")
         return True
     except Exception:
         return False
+
+# ---------------------------------------------------------------------------
+# Verdict
+# ---------------------------------------------------------------------------
+
+def not_indexed(vec: dict, memory_failed: int, memory_errors: list[str]) -> list[str]:
+    """What a checkpoint had to index and didn't, one line each. Empty means OK.
+
+    Every failure belongs here. The verdict used to look only at whether the
+    transcript pass returned a count, and a failed pass returns 0, the same as
+    "nothing new", so it printed OK (#189). Truncated chunks are not a failure:
+    they are indexed and can be recalled, and the summary counts them.
+    """
+    problems = []
+    if vec["chunks"] < 0:
+        problems.append("VECTOR STACK UNAVAILABLE — embed did NOT run")
+    if vec["error"]:
+        problems.append(f"transcript not indexed: {vec['error']}")
+    if vec["failed"]:
+        problems.append(f"{vec['failed']} transcript chunk(s) failed to embed")
+    if memory_failed:
+        problems.append(f"{memory_failed} memory chunk(s) failed to embed")
+    return problems + memory_errors
 
 # ---------------------------------------------------------------------------
 # Main
@@ -622,7 +623,7 @@ def main():
     parser.add_argument("--session-id", default=None,
                         help="Explicit session UUID (overrides hook stdin JSON)")
     parser.add_argument("--cwd", default=None,
-                        help="Explicit project cwd for ~/.claude/projects resolution (overrides stdin/process cwd)")
+                        help="The session's project folder. Final: no other folder is tried when it has no transcript")
     args = parser.parse_args()
 
     started = time.monotonic()
@@ -646,6 +647,11 @@ def main():
     # Exiting non-zero from a Stop hook does not interrupt the session; it surfaces
     # the failure where it can be seen instead of leaving it in stderr nobody reads.
     session_jsonl = resolve_session_path(hook_input, args)
+    if not session_jsonl and not requested_session_id(hook_input, args):
+        cwd = os.path.abspath(args.cwd) if args.cwd else hook_input.get("cwd") or os.getcwd()
+        print(f"[session_end] FAILED — No session transcript was found for {cwd}; run it with "
+              "--cwd <the session's project folder> or --session-id <id>.", file=sys.stderr)
+        sys.exit(1)
     if not session_jsonl:
         print("[session_end] FAILED — no session JSONL found (checked --cwd/stdin/process-cwd/"
               f"install-root candidates, and their ancestors, under {CLAUDE_PROJECTS_DIR}). "
@@ -672,11 +678,13 @@ def main():
         vec = vectorize_transcript(archived)
         n_chunks = vec["chunks"]
         # Re-index memory files added/edited since last vectorization (mtime check).
-        mem_files, mem_chunks, mem_trunc, mem_fail = reindex_changed_memory()
+        mem_files, mem_chunks, mem_trunc, mem_fail, mem_errors = reindex_changed_memory()
+        problems = not_indexed(vec, mem_fail, mem_errors)
     else:
         vec = {"chunks": -1, "truncated": 0, "failed": 0, "error": None}
         n_chunks = None  # sentinel: deferred to /checkpoint (distinct from -1 "unavailable")
         mem_files = mem_chunks = mem_trunc = mem_fail = 0
+        problems = []
 
     # Hit-counter bumping belongs to the plain per-turn Stop hook only. The
     # watchdog (would inflate counters) and /checkpoint (the per-turn hook
@@ -716,6 +724,8 @@ def main():
         if vec["error"]:
             line += f", error={vec['error']}"
         log_entry.append(line)
+    if problems:
+        log_entry.append(f"- ⚠️ Checkpoint FAILED to index: {'; '.join(problems)}")
     if not WATCHDOG_MODE and not CHECKPOINT_MODE:
         log_entry.append(
             f"- Memory hits auto-incremented: {len(incremented)}"
@@ -724,23 +734,22 @@ def main():
     log_path = ORCHESTRATOR_DIR / "LOG.md"
     if log_path.exists():
         try:
-            with log_path.open("a") as f:
+            with log_path.open("a", encoding="utf-8", newline="\n") as f:
                 f.write("\n".join(log_entry) + "\n")
         except Exception as e:
             print(f"[session_end] Could not write LOG.md entry: {e}", file=sys.stderr)
 
-    # Success summary to stderr — /checkpoint step 7's verification reads this.
+    # Summary to stderr, OK or DEGRADED — /checkpoint step 7's verification reads this.
     # Silence on success made real failures indistinguishable from "fine"
     # (Hearth, #devops 2026-06-10): a checkpoint that embedded 1,161 chunks and
     # one that crashed both printed nothing.
     if CHECKPOINT_MODE:
         elapsed = time.monotonic() - started
-        vec_ok = n_chunks is not None and n_chunks >= 0
         print(
-            f"[checkpoint] {'OK' if vec_ok else 'DEGRADED'} in {elapsed:.1f}s — "
+            f"[checkpoint] {'DEGRADED' if problems else 'OK'} in {elapsed:.1f}s — "
+            f"{'NOT INDEXED: ' + '; '.join(problems) + ' — ' if problems else ''}"
             f"archived {archived.name} ({'copied' if copied else 'already current'}); "
-            f"transcript chunks +{n_chunks if vec_ok else 0}"
-            f"{'' if vec_ok else ' (VECTOR STACK UNAVAILABLE — embed did NOT run)'}; "
+            f"transcript chunks +{max(n_chunks, 0)}; "
             f"memory files re-embedded {mem_files} (+{mem_chunks} chunks); "
             f"vector health: truncated={trunc}, failed={fail}"
             + (f", error={vec['error']}" if vec["error"] else ""),
@@ -791,8 +800,10 @@ def main():
         except Exception as e:
             print(f"[checkpoint] store-health check unavailable ({e})", file=sys.stderr)
 
-        if not vec_ok:
+        if problems:
             sys.exit(1)
 
 if __name__ == "__main__":
+    import oscompat
+    oscompat.utf8_stdio()
     main()

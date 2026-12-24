@@ -2,7 +2,9 @@
 """Acceptance harness for the memory system — design doc §8.
 
 Proves the four properties the tiering was built to guarantee, against the REAL
-store at the REAL budget. Everything else in this repo tests a component; this
+store at the unpaged budget (MS4CC_CONTEXT_BUDGET_CHARS, default 80,000). A live
+session is paged (design doc §4.6) and holds less; `session_start.py --check`
+measures that. Everything else in this repo tests a component; this
 tests the promise.
 
     A1  every binding rule reaches context — and if one does not, context is still
@@ -330,4 +332,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    import oscompat
+    oscompat.utf8_stdio()
     sys.exit(main())

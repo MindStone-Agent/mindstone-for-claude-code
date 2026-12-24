@@ -179,7 +179,7 @@ def report(inp: dict) -> None:
         return
     tmp = c._state_file(sid, f"status.pending.{os.getpid()}.tmp")  # one per writer: no interleaving
     try:
-        tmp.write_text(json.dumps(event))
+        tmp.write_text(json.dumps(event), encoding="utf-8", newline="\n")
         tmp.replace(pending)
     except OSError:
         try:
@@ -219,7 +219,7 @@ def report(inp: dict) -> None:
             except OSError:
                 return  # nothing waiting: a direct send already carried it
             try:
-                ev = json.loads(mine.read_text())
+                ev = json.loads(mine.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 ev = None
             try:
@@ -237,7 +237,7 @@ def report(inp: dict) -> None:
             try:  # put it back, unless a newer snapshot is already pending. Written in full under
                 # its own name first, then linked in: a link is all-or-nothing, so another flusher
                 # can never take an empty file between the create and the write.
-                mine.write_text(json.dumps(ev))
+                mine.write_text(json.dumps(ev), encoding="utf-8", newline="\n")
                 os.link(mine, pending)
             except OSError:
                 pass

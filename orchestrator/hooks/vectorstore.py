@@ -35,6 +35,8 @@ import sqlite_vec
 
 from scrubber import scrub
 
+from textclean import no_lone_surrogates  # noqa: E402,F401  (re-exported)
+
 EMBEDDING_DIMS = 768  # nomic-embed-text via local Ollama (8K context)
 
 # sqlite-vec refuses a KNN k above this — "k value in knn query too large,
@@ -130,54 +132,103 @@ class VectorStore:
         now = int(time.time())
 
         inserted = 0
-        for chunk, vec in zip(chunks, vectors):
-            # Single choke point: nothing reaches `chunks.text` (what recall
-            # returns) unscrubbed, whatever the ingest path. Scrub before the id
-            # so an unchanged scrubbed chunk keeps a stable id.
-            clean = scrub(chunk.text)
-            if clean != chunk.text:
-                chunk.text = clean
-                chunk.chunk_id = None
-            chunk_id = chunk.chunk_id or chunk.compute_id()
-            # Check if already indexed
-            existing = conn.execute(
-                "SELECT chunk_id FROM chunks WHERE chunk_id = ?", (chunk_id,)
-            ).fetchone()
-
-            if existing:
-                conn.execute(
-                    "UPDATE chunks SET last_seen_at = ? WHERE chunk_id = ?",
-                    (now, chunk_id),
-                )
-            else:
-                conn.execute(
-                    """INSERT INTO chunks
-                    (chunk_id, source_type, source_path, start_line, end_line, text, metadata_json, created_at, last_seen_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        chunk_id,
-                        chunk.source_type,
-                        chunk.source_path,
-                        chunk.start_line,
-                        chunk.end_line,
-                        chunk.text,
-                        json.dumps(chunk.metadata),
-                        now,
-                        now,
-                    ),
-                )
-                # Insert into vec table — need rowid bridge
-                rowid = conn.execute(
-                    "SELECT rowid FROM chunks WHERE chunk_id = ?", (chunk_id,)
-                ).fetchone()[0]
-                conn.execute(
-                    "INSERT INTO vec_chunks(rowid, embedding) VALUES (?, ?)",
-                    (rowid, _vec_to_blob(vec)),
-                )
-                inserted += 1
-
-        conn.commit()
+        try:
+            for chunk, vec in zip(chunks, vectors):
+                if not any(vec):
+                    # A failed embed. Stored, it would score 0.500 against every
+                    # query forever. The chunk stays unindexed; callers retry
+                    # these (see indexer.py).
+                    continue
+                inserted += self._insert(conn, chunk, vec, now)
+            conn.commit()
+        except Exception:
+            # Never leave a half-written chunk or the write lock behind: a vector of
+            # the wrong size, a full disk or a sqlite-vec error lands here (2026-12-12).
+            conn.rollback()
+            raise
         return inserted
+
+    @staticmethod
+    def _insert(conn: sqlite3.Connection, chunk: Chunk, vec: list[float], now: int) -> int:
+        """Insert one chunk and its vector unless its id is stored already (then mark it seen).
+        Returns 1 when a row was added. The caller commits."""
+        # Single choke point: nothing reaches `chunks.text` (what recall
+        # returns) unscrubbed, whatever the ingest path. Scrub before the id
+        # so an unchanged scrubbed chunk keeps a stable id.
+        clean = scrub(no_lone_surrogates(chunk.text))
+        if clean != chunk.text:
+            chunk.text = clean
+            chunk.chunk_id = None
+        chunk_id = chunk.chunk_id or chunk.compute_id()
+        existing = conn.execute(
+            "SELECT chunk_id FROM chunks WHERE chunk_id = ?", (chunk_id,)
+        ).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE chunks SET last_seen_at = ? WHERE chunk_id = ?",
+                (now, chunk_id),
+            )
+            return 0
+        conn.execute(
+            """INSERT INTO chunks
+            (chunk_id, source_type, source_path, start_line, end_line, text, metadata_json, created_at, last_seen_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                chunk_id,
+                chunk.source_type,
+                chunk.source_path,
+                chunk.start_line,
+                chunk.end_line,
+                chunk.text,
+                json.dumps(chunk.metadata),
+                now,
+                now,
+            ),
+        )
+        # Insert into vec table — need rowid bridge
+        rowid = conn.execute(
+            "SELECT rowid FROM chunks WHERE chunk_id = ?", (chunk_id,)
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO vec_chunks(rowid, embedding) VALUES (?, ?)",
+            (rowid, _vec_to_blob(vec)),
+        )
+        return 1
+
+    def replace_groups(self, groups: list[tuple[dict[int, str], list[Chunk], list[list[float]]]]) -> list[bool]:
+        """Swap chunks in ONE transaction (the re-strip, #177). Each group is ({rowid: chunk_id}
+        of the stored chunks it replaces, the new chunks, their vectors). A group whose stored
+        rows are no longer exactly those (another pass changed them since they were read) is
+        left as it is. Returns, per group, whether it was swapped. Any error rolls back all."""
+        conn = self._conn_or_init()
+        import time
+        now = int(time.time())
+        swapped: list[bool] = []
+        if conn.in_transaction:  # never commit someone else's half-done writes along with ours
+            raise RuntimeError("replace_groups needs a connection with no open transaction")
+        conn.execute("BEGIN IMMEDIATE")  # take the write lock before reading what to delete
+        try:
+            for old, chunks, vectors in groups:
+                if len(chunks) != len(vectors):
+                    raise ValueError(f"chunks ({len(chunks)}) / vectors ({len(vectors)}) length mismatch")
+                rowids = list(old)
+                marks = ",".join("?" * len(rowids))
+                now_stored = dict(conn.execute(
+                    f"SELECT rowid, chunk_id FROM chunks WHERE rowid IN ({marks})", rowids
+                ).fetchall()) if rowids else {}
+                if not rowids or now_stored != old:
+                    swapped.append(False)
+                    continue
+                conn.execute(f"DELETE FROM vec_chunks WHERE rowid IN ({marks})", rowids)
+                conn.execute(f"DELETE FROM chunks WHERE rowid IN ({marks})", rowids)
+                for chunk, vec in zip(chunks, vectors):
+                    self._insert(conn, chunk, vec, now)
+                swapped.append(True)
+            conn.commit()
+        except BaseException:  # Ctrl-C too: a half swap must never be left for a later commit
+            conn.rollback()
+            raise
+        return swapped
 
     def delete_by_source_path(self, source_path: str) -> int:
         """Remove all chunks for a given source path. Useful when a file changes."""
@@ -233,6 +284,13 @@ class VectorStore:
         If `mmr=True`, applies Maximal Marginal Relevance to diversify results.
         `mmr_lambda` ∈ [0,1]: 1.0 = pure similarity, 0.0 = pure diversity.
         """
+        # A failed embed (zero vector) scores exactly 0.500 against every chunk,
+        # which passes the recall floor: an embedder outage would inject
+        # arbitrary chunks that look like matches. Fail closed instead.
+        if not any(query_vec):
+            self.last_search_stats = {"requested": k, "returned": 0, "degenerate_query": True}
+            return []
+
         conn = self._conn_or_init()
         blob = _vec_to_blob(query_vec)
 

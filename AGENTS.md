@@ -22,7 +22,7 @@ MS4CC registers four hooks via `~/.claude/settings.json` (merged from `orchestra
 
 | Hook | When | Effect |
 |---|---|---|
-| **`SessionStart`** | Session begin (matchers: `startup`, `resume`, `compact`, `clear`) | Loads `IDENTITY.md`, `USER.md`, `LOG.md` tail, all critical/evergreen memories in full, and weighted top-N project memories. Detects fresh-clone state and emits onboarding invitation if no `IDENTITY.md` exists. On `source==compact`, also replays `orchestrator/transcripts/.handoff.md` as post-compaction context and kicks a detached background embed of the archived pre-compaction transcript. |
+| **`SessionStart`** | Session begin (matchers: `startup`, `resume`, `compact`, `clear`) | Loads `IDENTITY.md`, `USER.md`, `LOG.md` tail, all critical/evergreen memories in full, and weighted top-N project memories. Also loads the lines of Claude Code's auto-memory index (`~/.claude/projects/<project>/memory/MEMORY.md`) that Claude Code's own 200-line / 25KB limit cuts off, every one of them, in up to 40 auto-memory pages of their own that take no room from the rest of the session context (a page with nothing to carry prints nothing; an index that needs more than 40 names the remainder and fails `--check`). Detects fresh-clone state and emits onboarding invitation if no `IDENTITY.md` exists. On `source==compact`, also replays `orchestrator/transcripts/.handoff.md` as post-compaction context and kicks a detached background embed of the archived pre-compaction transcript. |
 | **`UserPromptSubmit`** | Per user turn | Queries `vectors.db` for semantic matches against the prompt; injects top-K chunks (memory + transcripts) with MMR diversification and similarity threshold. At 85% context (`CAIRN_COMPACT_THRESHOLD=0.85`), injects a danger-zone directive: the orchestrator writes a rich handoff to `orchestrator/transcripts/.handoff.md` and runs the `/checkpoint` judgment (LOG entry, new memories), but does NOT embed (deferred). |
 | **`PreCompact`** | Before any compaction | **Compaction-handoff linchpin.** Archives the live transcript JSONL and appends a `## RECENT TAIL` section to `orchestrator/transcripts/.handoff.md` from the JSONL tail — capturing work done between the 85% rich handoff and the actual compaction cliff. No model call; no embed. Fires before ANY compaction (harness-auto or manual), making it the threshold-independent safety floor. |
 | **`Stop`** | Per turn completion | Archives the session JSONL into `orchestrator/transcripts/`. Does NOT embed (re-embedding per turn runs the machine hot — embedding is deferred to `/checkpoint` and the post-compaction background embed). Scans for memory-filename citations, auto-increments `hits` counters in memory frontmatter, and appends a one-line entry to `LOG.md`. |
@@ -129,7 +129,7 @@ Slash commands (registered alongside the framework-internal commands above):
 - **`/synapse-post <channel> <body>`** — send a message.
 - **`/synapse-watch`** — continuous Synapse attentiveness via periodic self-scheduled wake-ups (`ScheduleWakeup`). Invoke as **`/loop /synapse-watch`** for the warm-path pattern — the same session stays alive across polling cycles, preserving prompt cache + identity context + conversation history. A bare `/synapse-watch` does a one-shot check and stops.
 
-When active, `synapse_session_start.py` surfaces recent mentions at session start, and `synapse_user_prompt_submit.py` injects a `<synapse-digest>` block of new mentions on each user turn alongside semantic recall. Each Claude Code session keeps its own cursor (`~/.synapse/<handle>.cursor.<session_id>.json`), pinned by the SessionStart hook for each configured channel and otherwise seeded from the shared `<handle>.cursor.json` on the first prompt, so one open session reading a mention does not hide it from another. The cursor advances on fetch, so already-surfaced mentions don't repeat within a session.
+When active, `synapse_session_start.py` surfaces recent mentions at session start, and `synapse_user_prompt_submit.py` injects a `<synapse-digest>` block of new mentions on each user turn alongside semantic recall. Each Claude Code session keeps its own cursor (`~/.synapse/<handle>.cursor.<session_id>.json`), pinned by the SessionStart hook for each configured channel and otherwise seeded from the shared `<handle>.cursor.json` on the first prompt, so one open session reading a mention does not hide it from another. The cursor advances on fetch, so already-surfaced mentions don't repeat within a session. A digest is kept under the hook's 10,000-character limit, so it can cut or leave out messages; when it says so, run the `check --since` command it gives before acting on anything the left-out messages might cover.
 
 ## Asking the user questions
 
@@ -197,6 +197,22 @@ A check that cannot fail is worse than no check, because it reads as coverage. M
 - **Classify a command before you run it.** Decide whether it is read-only or side-effecting. When a test, check or smoke script would change production, post, send, or write to state other people or agents rely on outside your own scratch space, it is a deployment, not a test: check that the command and its target are right instead of running it, and report it as unrun (name the gap, per "Artifact-present ≠ feature-works"). Running it for real needs the user's go-ahead. Work the rest of this file asks for (commits, PRs, channel posts) follows its own rules.
 - **Search before you file or post.** Before filing an issue, card or doc, check whether it already exists; before posting, check where it will land, as whom, and who can read it.
 - **Fix the measurement before the assertion.** Ask what the check actually reads. A freshness check on a field that any run updates, including a manual one, can never see the dead schedule it was written to catch, however hard the assertion is made.
+
+### No unverified hypotheses
+
+Never present a hypothesis, cause, explanation, or recommendation as fact. **Run the test that
+distinguishes it from the alternatives first, then answer.** If that test is impossible, or is one
+"Classify a command before you run it" says not to run without the user's go-ahead, say
+*"I have not verified this"* in those words and name the test that would settle it. For a
+recommendation, the test is whether it works: run it on a scratch copy.
+
+A hedge ("probably", "likely", "should be", "I'd expect", or any rewording of one) on a cause or
+recommendation means the check was not run: stop and run it, or use the sentence above. A hedge
+on a stated residual risk, with its test named, is not covered by this rule.
+
+This extends "No assumptions" (read the code or run the check before a finding) and "Show the
+green run" (verify a status claim the way the user would). This one covers the **why** and the
+**what to do**, which is where guesses actually reach the operator.
 
 ### Adversarial QA (mandatory for critical outcomes)
 

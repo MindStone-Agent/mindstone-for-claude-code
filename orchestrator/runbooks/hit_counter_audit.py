@@ -80,7 +80,7 @@ def _self_test() -> int:
         mem = tmp / "memory"
         mem.mkdir()
         for stem in ("feedback_alpha_rule", "feedback_beta_rule", "feedback_gamma_rule"):
-            (mem / f"{stem}.md").write_text(FM.format(stem=stem))
+            (mem / f"{stem}.md").write_text(FM.format(stem=stem), encoding="utf-8", newline="\n")
 
         # Redirect the module at the temp store, restore afterwards.
         orig_mem, orig_state = se.MEMORY_DIR, se.STATE_PATH
@@ -90,7 +90,7 @@ def _self_test() -> int:
             transcript = tmp / "2026-01-01__test.jsonl"
 
             def hits(stem):
-                for line in (mem / f"{stem}.md").read_text().splitlines():
+                for line in (mem / f"{stem}.md").read_text(encoding="utf-8").splitlines():
                     if line.startswith("hits:"):
                         return int(line.split(":", 1)[1])
                 return -1
@@ -111,13 +111,13 @@ def _self_test() -> int:
                     "role": "assistant", "content": [{"type": "text", "text": text}]}})
 
             # --- 1. A name that appears ONLY inside an injected record is not a citation.
-            transcript.write_text(injected("feedback_alpha_rule.md") + "\n")
+            transcript.write_text(injected("feedback_alpha_rule.md") + "\n", encoding="utf-8", newline="\n")
             got = se.auto_increment_hits(transcript)
             ck("an injected index mention credits NOTHING", got, [])
             ck("  and the counter really did not move", hits("feedback_alpha_rule"), 0)
 
             # --- 2. The same name in authored text IS a citation.
-            with transcript.open("a") as f:
+            with transcript.open("a", encoding="utf-8", newline="\n") as f:
                 f.write(wrote("I applied feedback_alpha_rule.md before touching that config.") + "\n")
             got = se.auto_increment_hits(transcript)
             ck("an authored mention credits the memory", got, ["feedback_alpha_rule.md"])
@@ -132,7 +132,7 @@ def _self_test() -> int:
             ck("  the counter is still one, not two", hits("feedback_alpha_rule"), 1)
 
             # --- 4. New authored text after the watermark still counts.
-            with transcript.open("a") as f:
+            with transcript.open("a", encoding="utf-8", newline="\n") as f:
                 f.write(wrote("Then feedback_beta_rule.md came up and I followed it.") + "\n")
             got = se.auto_increment_hits(transcript)
             ck("NEW text after the watermark is still credited", got, ["feedback_beta_rule.md"])
@@ -142,14 +142,14 @@ def _self_test() -> int:
             ck("an unmentioned memory stays at zero", hits("feedback_gamma_rule"), 0)
 
             # --- 6. Truncation/replacement must not seek past EOF and scan nothing.
-            transcript.write_text(wrote("short file mentioning feedback_gamma_rule.md once.") + "\n")
+            transcript.write_text(wrote("short file mentioning feedback_gamma_rule.md once.") + "\n", encoding="utf-8", newline="\n")
             got = se.auto_increment_hits(transcript)
             ck("a REPLACED (shorter) transcript is rescanned from the start",
                got, ["feedback_gamma_rule.md"])
 
             # --- 7. The watermark advances even on an unproductive scan, so a quiet
             #        turn does not leave the window open to be re-counted later.
-            state = json.loads((tmp / "state.json").read_text())
+            state = json.loads((tmp / "state.json").read_text(encoding="utf-8"))
             ck("the watermark is persisted at EOF",
                state["hit_scan_offsets"]["2026-01-01__test.jsonl"] == transcript.stat().st_size)
 
@@ -190,10 +190,10 @@ def _self_test() -> int:
             # --- the watermark must be LINE-ALIGNED so a torn final record is
             #     re-read when whole rather than half-scanned and skipped forever.
             torn = tmp / "torn.jsonl"
-            torn.write_text(cite + "\n" + '{"type":"assistant","message":{"content":[{"typ')
+            torn.write_text(cite + "\n" + '{"type":"assistant","message":{"content":[{"typ', encoding="utf-8", newline="\n")
             before = hits("feedback_alpha_rule")
             se.auto_increment_hits(torn)
-            st = json.loads((tmp / "state.json").read_text())
+            st = json.loads((tmp / "state.json").read_text(encoding="utf-8"))
             ck("the watermark stops at the last COMPLETE record",
                st["hit_scan_offsets"]["torn.jsonl"], len(cite) + 1)
             ck("  and the complete record before it was still credited",
@@ -201,7 +201,7 @@ def _self_test() -> int:
             # Completing the torn record must then credit it — not skip it.
             torn.write_text(cite + "\n" + json.dumps(
                 {"type": "assistant", "message": {"role": "assistant", "content": [
-                    {"type": "text", "text": "and feedback_gamma_rule.md too"}]}}) + "\n")
+                    {"type": "text", "text": "and feedback_gamma_rule.md too"}]}}) + "\n", encoding="utf-8", newline="\n")
             got = se.auto_increment_hits(torn)
             ck("CONTROL the once-torn record is credited once it is complete",
                got, ["feedback_gamma_rule.md"])
@@ -314,4 +314,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    import oscompat
+    oscompat.utf8_stdio()
     raise SystemExit(main())
