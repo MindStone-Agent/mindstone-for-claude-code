@@ -146,7 +146,7 @@ bash "$P/orchestrator/bootstrap.sh" > "$TMP/log" 2>&1; check "it stops, and the 
 check "and names the file and the reason" "$(grep -c "settings.json is not UTF-8" "$TMP/log")" 1
 
 echo "== settings that aren't one object =="
-for text in $' \n\t\n' '{"model": "opus"} {"model": "sonnet"}' '["a"]' '{"model": ' '{"n": .5}'; do
+for text in $' \n\t\n' '{"model": "opus"} {"model": "sonnet"}' '["a"]' '{"model": ' '{"n": .5}' '{"n": NaN}'; do
   rm -f "$S"*; printf '%s' "$text" > "$S"; before="$(cksum < "$S")"
   bash "$P/orchestrator/bootstrap.sh" > "$TMP/log" 2>&1
   check "it stops, says so, and leaves the file: ${text:0:12}" \

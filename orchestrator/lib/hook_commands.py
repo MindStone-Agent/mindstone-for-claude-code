@@ -70,12 +70,16 @@ def _commands(node: object) -> list[str]:
     return [c for v in node for c in _commands(v)] if isinstance(node, list) else []
 
 
+def _not_json(word: str) -> None:
+    raise ValueError(f"{word} is not JSON")  # Python reads NaN and Infinity; jq saves them as null and 1.797e308
+
+
 def ours_in(settings: Path, folder: str) -> list[str]:
     """Each hook command in a settings file that is ours, exactly as written there. Stops when the
     file isn't UTF-8 (jq would replace each character it can't read, and save that over the user's
     text) or isn't one JSON object (jq accepts nothing at all, or several documents)."""
     try:
-        data = json.loads(settings.read_text(encoding="utf-8-sig"))
+        data = json.loads(settings.read_text(encoding="utf-8-sig"), parse_constant=_not_json)
     except UnicodeDecodeError:
         sys.exit(f"  ERROR: {settings} is not UTF-8 text (it may be saved as Windows-1252 or UTF-16), and it was "
                  "left as it is. Save it as UTF-8, then re-run.")
