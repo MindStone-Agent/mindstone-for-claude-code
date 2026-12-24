@@ -6,7 +6,7 @@ name: tests
 
 on:
   push:
-    branches: ['**']
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -45,13 +45,18 @@ jobs:
       - name: Test suite
         run: python -m pytest tests -q -rs
         working-directory: orchestrator
-      - name: Standalone tests
+      - name: test_synapse_session_cursors.py
         if: ${{ !cancelled() }}
-        run: |
-          python orchestrator/tests/test_synapse_session_cursors.py
-          python orchestrator/tests/test_synapse_client_me.py
-          bash orchestrator/tests/test_merge_settings.sh
-          bash orchestrator/tests/test_bootstrap.sh
+        run: python orchestrator/tests/test_synapse_session_cursors.py
+      - name: test_synapse_client_me.py
+        if: ${{ !cancelled() }}
+        run: python orchestrator/tests/test_synapse_client_me.py
+      - name: test_merge_settings.sh
+        if: ${{ !cancelled() }}
+        run: bash orchestrator/tests/test_merge_settings.sh
+      - name: test_bootstrap.sh
+        if: ${{ !cancelled() }}
+        run: bash orchestrator/tests/test_bootstrap.sh
       - name: A real install, twice
         if: ${{ !cancelled() }}
         run: bash orchestrator/tests/test_install_end_to_end.sh
