@@ -532,27 +532,44 @@ class Indexer:
             print(msg)
 
     def _embed_and_store(self, chunks: list, label: str) -> int:
-        """Embed and store chunks in batches of SAVE_BATCH, saving each batch before
-        the next is embedded (MS4CC#153). vectors.db moves forward while a long run
-        works, and a run that is stopped keeps every saved batch: the next run starts
-        from max_end_line_for_source, so it resumes after the last saved batch
-        instead of starting over. The chunks are in line order (chunk_transcript), so
-        the saved batches are always a contiguous prefix. Prints progress with an ETA
-        to stderr when there is more than one batch."""
+        """Embed and store chunks in batches of about SAVE_BATCH, saving each batch
+        before the next is embedded (MS4CC#153). vectors.db moves forward while a long
+        run works, and a run that is stopped keeps every saved batch: the next run
+        starts from max_end_line_for_source, so it resumes after the last saved batch
+        instead of starting over.
+
+        Resume works in lines, not chunks, and a long turn is hard-split into chunks
+        that share its line number. So a batch ends only where one chunk's last line
+        is before the next chunk's first line (the test _storable uses): every line
+        up to the highest saved end_line is saved whole. A batch runs forward past
+        SAVE_BATCH to the next such boundary, so a single line with more chunks than
+        SAVE_BATCH is one batch, never an empty one.
+
+        If _storable holds a batch's failed tail back for retry, the run stops there.
+        Saving a later batch would move the resume point past the held-back chunks,
+        and the next run would never retry them.
+
+        Prints progress with an ETA to stderr when there is more than one batch."""
         total = len(chunks)
-        batches = (total + SAVE_BATCH - 1) // SAVE_BATCH
         stored = 0
         started = time.monotonic()
-        for b in range(batches):
-            part = chunks[b * SAVE_BATCH:(b + 1) * SAVE_BATCH]
-            kept, vectors = self._storable(part, self.embedder.embed_batch([c.text for c in part]))
+        start = 0
+        while start < total:
+            end = min(total, start + SAVE_BATCH)
+            while end < total and chunks[end - 1].end_line >= chunks[end].start_line:
+                end += 1
+            part = chunks[start:end]
+            embedded = self.embedder.embed_batch([c.text for c in part])
+            kept, vectors = self._storable(part, embedded)
             stored += self.store.upsert(kept, vectors)
-            done = min(total, (b + 1) * SAVE_BATCH)
-            if batches > 1:
+            if is_failed_vector(embedded[-1]):  # _storable held this batch's tail back
+                return stored
+            if start > 0 or end < total:
                 elapsed = time.monotonic() - started
-                eta = elapsed / done * (total - done)
-                print(f"[indexer] {label}: {done}/{total} chunks saved "
+                eta = elapsed / end * (total - end)
+                print(f"[indexer] {label}: {end}/{total} chunks saved "
                       f"({elapsed:.0f} s, about {eta:.0f} s left)", file=sys.stderr, flush=True)
+            start = end
         return stored
 
     def index_memory_file(self, path: Path) -> int:
