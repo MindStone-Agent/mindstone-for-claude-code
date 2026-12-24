@@ -72,15 +72,18 @@ def _commands(node: object) -> list[str]:
 
 def ours_in(settings: Path, folder: str) -> list[str]:
     """Each hook command in a settings file that is ours, exactly as written there. Stops when the
-    file isn't UTF-8: jq would replace each character it can't read, and save that over the user's text."""
+    file isn't UTF-8 (jq would replace each character it can't read, and save that over the user's
+    text) or isn't one JSON object (jq accepts nothing at all, or several documents)."""
     try:
         data = json.loads(settings.read_text(encoding="utf-8-sig"))
     except UnicodeDecodeError:
         sys.exit(f"  ERROR: {settings} is not UTF-8 text (it may be saved as Windows-1252 or UTF-16), and it was "
                  "left as it is. Save it as UTF-8, then re-run.")
     except ValueError:
-        return []  # not JSON: bootstrap says so, and stops
-    hooks = data.get("hooks") if isinstance(data, dict) else None
+        data = []
+    if data is not None and not isinstance(data, dict):
+        sys.exit(f"  ERROR: {settings} does not hold one settings object. It was left as it is. Fix it, then re-run.")
+    hooks = (data or {}).get("hooks")
     return sorted({c for c in _commands(hooks) if our_prefixes(c, folder)})
 
 

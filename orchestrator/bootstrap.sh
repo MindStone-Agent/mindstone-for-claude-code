@@ -312,11 +312,6 @@ else
 
   if [[ -s "$SETTINGS_FILE" ]]; then
     hook_commands ours "$(native "$ORCHESTRATOR_DIR")" "$(native "$SETTINGS_FILE")" > "$MERGE_DIR/ours.json"
-    # jq accepts an empty stream or several documents, and would write back an empty or invalid file.
-    if [[ "$(run_jq -n '[inputs] | length == 1 and (.[0] | type == "object" or . == null)' < "$SETTINGS_FILE" 2>/dev/null)" != true ]]; then
-      echo "  ERROR: $SETTINGS_FILE does not hold one settings object. It was left as it is. Fix it, then re-run."
-      exit 1
-    fi
     cp "$SETTINGS_FILE" "${SETTINGS_FILE}.backup.$(date +%s)"
     sl_before=$(run_jq -c '.statusLine // null' < "$SETTINGS_FILE" 2>/dev/null || echo null)
     # Merge hooks PER-EVENT (orchestrator/lib/merge-settings.jq): re-add the
