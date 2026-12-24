@@ -46,14 +46,17 @@ def read_user_text(path: Path) -> str:
     strict UTF-8 stops at its first dash or accented letter: a rule was skipped, or the session
     started without its memory. A line that isn't UTF-8 is read in the old code page, line by line,
     because a log can hold both (one line holding both is read as the old code page). NUL bytes
-    at the end, which a crash can leave, are dropped; with NULs anywhere else it isn't text in either
-    (UTF-16), so it still raises.
+    at the end, which a crash can leave, are dropped; with NULs anywhere else, or
+    a UTF-16 byte order mark, it isn't text in either, so it still raises.
     A byte order mark is dropped, since it hid a memory's frontmatter. Newlines as in Path.read_text."""
-    data = path.read_bytes().rstrip(b"\0")
+    data = path.read_bytes()
+    utf16 = data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+    if not utf16:
+        data = data.rstrip(b"\0")
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
-        if b"\0" in data:
+        if utf16 or b"\0" in data:
             raise
         old, lines = _legacy_codec(), []
         for line in data.split(b"\n"):

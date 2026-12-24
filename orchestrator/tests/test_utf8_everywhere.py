@@ -252,12 +252,15 @@ def test_a_file_a_crash_ended_in_nuls_still_boots(store, name):
     assert "DEGRADED BOOT" not in context and "Old — text" in context and "\0" not in context
 
 
-def test_pre_compact_sets_aside_a_handoff_it_cannot_read(store):
+@pytest.mark.parametrize("text", ["# Handoff\nRIGHT NOW\n", "Привет\n", "Привет"])
+@pytest.mark.parametrize("codec", ["utf-16-le", "utf-16-be"])
+def test_pre_compact_sets_aside_a_handoff_it_cannot_read(store, text, codec):
+    """In UTF-16, one line of Cyrillic holds no NUL byte but its newline's, at the very end."""
     transcript = store.parent / "t.jsonl"
     said = {"type": "user", "message": {"role": "user", "content": "please check"}}
     transcript.write_text(json.dumps(said) + "\n", encoding="utf-8", newline="\n")
     handoff = store / "transcripts" / ".handoff.md"
-    written = "# Handoff\nRIGHT NOW\n".encode("utf-16")
+    written = ("\ufeff" + text).encode(codec)
     handoff.write_bytes(written)
     run_hook(store, "pre_compact.py", {"session_id": "t", "transcript_path": str(transcript), "cwd": str(store)})
     new = handoff.read_text(encoding="utf-8")
