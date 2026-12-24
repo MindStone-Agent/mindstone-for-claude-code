@@ -75,6 +75,8 @@ def format_results(results: list[dict], max_chars_per_result: int = 400) -> str:
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
+    import oscompat
+    oscompat.utf8_stdio()
     parser = argparse.ArgumentParser(description="Semantic recall over orchestrator memory + transcripts")
     parser.add_argument("query", help="The query string")
     parser.add_argument("--k", type=int, default=8, help="Top-K results (default 8)")

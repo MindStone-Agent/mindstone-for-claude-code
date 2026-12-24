@@ -222,7 +222,7 @@ def _merge_synapse_hooks_into_settings() -> dict:
 
     if added or not settings_path.exists():
         tmp_path = settings_path.with_name("settings.json.tmp")
-        tmp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        tmp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
         tmp_path.replace(settings_path)
 
     return {
@@ -367,12 +367,12 @@ def cmd_setup(_args: argparse.Namespace) -> int:
         "http_timeout = 5",
         "",
     ] + _kept_fleet_lines(CONFIG_PATH)  # Fleet's opt-in survives a re-run of setup
-    CONFIG_PATH.write_text("\n".join(config_lines), encoding="utf-8")
+    CONFIG_PATH.write_text("\n".join(config_lines), encoding="utf-8", newline="\n")
 
     # Write token.
     ensure_synapse_dir()
     token_path = HOME_SYNAPSE / f"{handle}.token"
-    token_path.write_text(token, encoding="utf-8")
+    token_path.write_text(token, encoding="utf-8", newline="\n")
     try:
         os.chmod(token_path, 0o600)
     except OSError:
@@ -717,6 +717,9 @@ def cmd_await(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):  # Windows pipes default to the ANSI code page
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors=stream.errors)
     parser = argparse.ArgumentParser(prog="synapse", description="Synapse client (MS4CC)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 

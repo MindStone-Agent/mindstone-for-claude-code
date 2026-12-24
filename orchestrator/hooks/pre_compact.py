@@ -38,6 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from claude_dirs import config_dir, newest_transcript, project_dir_names
+from textclean import read_user_text
 from transcript_mirror import mirror
 
 HOOK_FILE = Path(__file__).resolve()
@@ -179,9 +180,21 @@ def _refresh_handoff_tail(tp: Path) -> bool:
     if not tail:
         return False
     try:
-        existing = HANDOFF_PATH.read_text() if HANDOFF_PATH.exists() else ""
-    except Exception:
-        existing = ""
+        existing = read_user_text(HANDOFF_PATH) if HANDOFF_PATH.exists() else ""
+    except UnicodeDecodeError as e:  # not text: set it aside, never overwrite what someone wrote
+        aside = HANDOFF_PATH.with_name(".handoff.unreadable.md")
+        try:
+            HANDOFF_PATH.replace(aside)
+        except OSError:
+            print(f"[pre_compact] handoff left as it is, it can't be read ({e})", file=sys.stderr)
+            return False
+        existing = (
+            "# HANDOFF (mechanical: the written handoff could not be read as text)\n\n"
+            f"The written handoff was kept as `{aside}` (often UTF-16). Read it before you continue.\n"
+        )
+    except OSError as e:  # locked for a moment, say: it may be fine, so leave it alone
+        print(f"[pre_compact] handoff left as it is, it can't be opened ({e})", file=sys.stderr)
+        return False
     # strip any prior RECENT TAIL section so it doesn't accumulate across compactions
     if RECENT_TAIL_MARKER in existing:
         existing = existing.split(RECENT_TAIL_MARKER, 1)[0].rstrip()
@@ -193,7 +206,7 @@ def _refresh_handoff_tail(tp: Path) -> bool:
     new = existing.rstrip() + "\n\n" + tail + "\n"
     try:
         HANDOFF_PATH.parent.mkdir(parents=True, exist_ok=True)
-        HANDOFF_PATH.write_text(new)
+        HANDOFF_PATH.write_text(new, encoding="utf-8", newline="\n")
         return True
     except Exception as e:
         print(f"[pre_compact] handoff tail write failed ({e})", file=sys.stderr)
@@ -228,4 +241,6 @@ def main():
 
 
 if __name__ == "__main__":
+    import oscompat
+    oscompat.utf8_stdio()
     main()

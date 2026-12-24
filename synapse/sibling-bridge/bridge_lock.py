@@ -15,7 +15,7 @@ def acquire(path, timeout=5.0, stale_after=30.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            open(lock, "x").close()
+            open(lock, "xb").close()
             return lock
         except FileExistsError:
             try:

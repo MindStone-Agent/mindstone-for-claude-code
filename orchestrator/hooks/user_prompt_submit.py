@@ -26,6 +26,7 @@ from pathlib import Path
 # Found even when Python leaves the script's own folder off its path (PYTHONSAFEPATH, `python -P`).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oscompat  # noqa: E402
+from textclean import read_user_text  # noqa: E402
 from claude_dirs import config_dir, newest_transcript, project_dir_names  # noqa: E402
 
 HOOK_FILE = Path(__file__).resolve()
@@ -191,7 +192,7 @@ def _frontmatter_for(path_str, parser):
     try:
         if not path_str:
             return {}
-        fm, _ = parser(Path(path_str).read_text())
+        fm, _ = parser(read_user_text(Path(path_str)))
         return fm or {}
     except Exception:
         return {}
@@ -268,7 +269,7 @@ def maybe_run_watchdog(hook_input: dict) -> None:
         state: dict = {}
         if WATCHDOG_STATE_FILE.exists():
             try:
-                state = json.loads(WATCHDOG_STATE_FILE.read_text())
+                state = json.loads(WATCHDOG_STATE_FILE.read_text(encoding="utf-8"))
                 if not isinstance(state, dict):
                     state = {}
             except Exception:
@@ -283,7 +284,7 @@ def maybe_run_watchdog(hook_input: dict) -> None:
             state[session_id] = count
 
         try:
-            WATCHDOG_STATE_FILE.write_text(json.dumps(state))
+            WATCHDOG_STATE_FILE.write_text(json.dumps(state), encoding="utf-8", newline="\n")
         except Exception as e:
             print(f"[user_prompt_submit] watchdog state write failed ({e})", file=sys.stderr)
     except Exception as e:
@@ -387,7 +388,7 @@ def maybe_handoff_directive(hook_input: dict) -> str | None:
         state: dict = {}
         if HANDOFF_STATE_FILE.exists():
             try:
-                state = json.loads(HANDOFF_STATE_FILE.read_text())
+                state = json.loads(HANDOFF_STATE_FILE.read_text(encoding="utf-8"))
                 if not isinstance(state, dict):
                     state = {}
             except Exception:
@@ -398,7 +399,7 @@ def maybe_handoff_directive(hook_input: dict) -> str | None:
         def _save():
             try:
                 HANDOFF_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-                HANDOFF_STATE_FILE.write_text(json.dumps(state))
+                HANDOFF_STATE_FILE.write_text(json.dumps(state), encoding="utf-8", newline="\n")
             except Exception as e:
                 print(f"[user_prompt_submit] handoff state write failed ({e})", file=sys.stderr)
 
@@ -611,4 +612,5 @@ def main():
     print(json.dumps(output))
 
 if __name__ == "__main__":
+    oscompat.utf8_stdio()
     main()

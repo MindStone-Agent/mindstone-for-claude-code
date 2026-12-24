@@ -85,7 +85,7 @@ def _throttled(sid: str) -> bool:
     state: dict = {}
     try:
         if THROTTLE_STATE_FILE.exists():
-            state = json.loads(THROTTLE_STATE_FILE.read_text())
+            state = json.loads(THROTTLE_STATE_FILE.read_text(encoding="utf-8"))
             if not isinstance(state, dict):
                 state = {}
     except Exception:
@@ -98,7 +98,7 @@ def _throttled(sid: str) -> bool:
     state[sid] = now
     try:
         THROTTLE_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        THROTTLE_STATE_FILE.write_text(json.dumps(state))
+        THROTTLE_STATE_FILE.write_text(json.dumps(state), encoding="utf-8", newline="\n")
     except Exception as e:
         print(f"[post_tool_handoff] throttle state write failed ({e})", file=sys.stderr)
     return False
@@ -125,4 +125,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    import oscompat
+    oscompat.utf8_stdio()
     main()

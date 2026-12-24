@@ -161,7 +161,8 @@ def format_frontmatter(fm: dict) -> str:
 
 def migrate(path: Path) -> bool:
     """Migrate one file. Returns True if changed."""
-    text = path.read_text()
+    from textclean import read_user_text  # __main__ puts hooks/ on the path
+    text = read_user_text(path)
     fm, body = parse_frontmatter(text)
 
     name = path.name
@@ -206,7 +207,7 @@ def migrate(path: Path) -> bool:
     new_text = format_frontmatter(fm) + body.lstrip("\n")
     if new_text == text:
         return False
-    path.write_text(new_text)
+    path.write_text(new_text, encoding="utf-8", newline="\n")
     return True
 
 def main():
@@ -227,4 +228,7 @@ def main():
     print(f"Unchanged: {len(unchanged)}")
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+    import oscompat
+    oscompat.utf8_stdio()
     main()
