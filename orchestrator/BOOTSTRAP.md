@@ -18,8 +18,8 @@ This is how you install MindStone for Claude Code (MS4CC) on a new machine — f
 
 - **Claude Code** installed and configured
 - **Git** with access to the repo
-- **Python 3.10+** on `python3` in `PATH`
-- **jq** (required for automatic settings merging): `brew install jq` (macOS) or `apt-get install jq` (Linux). Without jq, the script skips the settings merge and you must merge manually.
+- **Python 3.10+** in `PATH`, as `python3` or `python`
+- **jq** (required for automatic settings merging): `brew install jq` (macOS), `apt-get install jq` (Linux) or `winget install jqlang.jq` (Windows). Without jq, the script skips the settings merge and you must merge manually.
 - **Ollama** (default embedding provider): install from [ollama.com](https://ollama.com), then `ollama pull nomic-embed-text` (~270 MB). No API key needed. Alternatively, set `EMBEDDER_BASE_URL`/`EMBEDDER_MODEL`/`EMBEDDER_API_KEY` for any OpenAI-compatible endpoint (e.g. a remote OpenAI key).
 
 ## Procedure

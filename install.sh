@@ -26,7 +26,8 @@
 # `gh repo clone`, which uses your gh token.) The curl one-liner also works:
 #   curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/mindstone-for-claude-code/main/install.sh | bash -s -- --project .
 #
-# Requirements: git and rsync. (The gh CLI is only needed to fetch a private fork.)
+# Requirements: git, and rsync when there is one (Git for Windows ships none; cp is used there).
+# (The gh CLI is only needed to fetch a private fork.)
 # bootstrap.sh additionally needs python3, and jq for the settings merge.
 
 set -euo pipefail
@@ -46,7 +47,7 @@ while [[ $# -gt 0 ]]; do
     --ref)          REF="$2"; shift 2;;
     --source)       SOURCE_DIR="$2"; shift 2;;
     --no-bootstrap) RUN_BOOTSTRAP=0; shift;;
-    -h|--help)      sed -n '2,33p' "$0"; exit 0;;
+    -h|--help)      sed -n '2,31p' "$0"; exit 0;;
     *) echo "Unknown option: $1 (try --help)" >&2; exit 2;;
   esac
 done
@@ -60,7 +61,7 @@ if [[ ! -d "$PROJECT_DIR" ]]; then
 fi
 PROJECT_DIR="$(cd "$PROJECT_DIR" && pwd)"
 
-for tool in git rsync; do
+for tool in git; do
   command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: '$tool' is required but not found." >&2; exit 1; }
 done
 
@@ -119,6 +120,30 @@ fi
 # ---------------------------------------------------------------------------
 section 2 "Installing engine (exact mirror)"
 
+# Make $2 an exact copy of $1. Without rsync the copy is completed beside $2, then swapped in by
+# renames, so a failed copy or a folder in use (Windows refuses to move it) leaves $2 as it was.
+mirror_dir() {
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a --delete "$1"/ "$2"/
+    return
+  fi
+  local old="$2.old"
+  rm -rf "$2.new"
+  rm -rf "$old" "$old".* 2>/dev/null || true
+  if [[ -e "$old" ]]; then old="$old.$$"; fi  # an earlier leftover is still in use
+  cp -Rp "$1" "$2.new"
+  if ! mv "$2" "$old"; then
+    rm -rf "$2.new"
+    echo "ERROR: $2 is in use. Close the Claude Code sessions and terminals using it, then re-run." >&2
+    exit 1
+  fi
+  if ! mv "$2.new" "$2"; then
+    mv "$old" "$2"
+    exit 1
+  fi
+  rm -rf "$old" || log "left behind (a file in it is in use): $old"
+}
+
 MIRROR_DIRS=(
   "orchestrator/hooks"
   "orchestrator/integrations"
@@ -131,7 +156,7 @@ for rel in "${MIRROR_DIRS[@]}"; do
   src="$SOURCE_DIR/$rel"
   [[ -d "$src" ]] || { log "skip (absent in source): $rel"; continue; }
   mkdir -p "$PROJECT_DIR/$rel"
-  rsync -a --delete "$src"/ "$PROJECT_DIR/$rel"/
+  mirror_dir "$src" "$PROJECT_DIR/$rel"
   log "mirrored: $rel/"
 done
 
@@ -163,7 +188,11 @@ done
 section 3 "Installing onboarding templates"
 if [[ -d "$SOURCE_DIR/onboarding" ]]; then
   mkdir -p "$PROJECT_DIR/onboarding"
-  rsync -a "$SOURCE_DIR/onboarding"/ "$PROJECT_DIR/onboarding"/
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a "$SOURCE_DIR/onboarding"/ "$PROJECT_DIR/onboarding"/
+  else
+    cp -Rp "$SOURCE_DIR/onboarding"/. "$PROJECT_DIR/onboarding"/
+  fi
   log "overlaid: onboarding/"
 fi
 
